@@ -2,9 +2,7 @@ using iTunes.SMTC.Keys;
 using Sentry.Extensibility;
 using Sentry.Protocol;
 using System.Net;
-using System.Runtime.ExceptionServices;
 using System.Runtime.InteropServices;
-using System.Security;
 using System.Text.Json;
 
 namespace iTunes.SMTC

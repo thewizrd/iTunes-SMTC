@@ -10,13 +10,19 @@
 		<ImplicitUsings>enable</ImplicitUsings>
 		<ApplicationIcon>Resources\app.ico</ApplicationIcon>
 		<Configurations>Debug;Release;UnpackagedDebug;UnpackagedRelease</Configurations>
+    <AssemblyTitle Condition="'$(Configuration)' == 'Debug' or '$(Configuration)' == 'UnpackagedDebug'">Media Controller Helper (Debug)</AssemblyTitle>
+    <AssemblyTitle Condition="'$(Configuration)' == 'Release' or '$(Configuration)' == 'UnpackagedRelease'">Media Controller Helper</AssemblyTitle>
 		<AssemblyVersion></AssemblyVersion>
 		<Version>1.3.3.0</Version>
 		<Company>Dave Antoine</Company>
+		<Title>$(AssemblyTitle)</Title>
+		<Product>$(AssemblyTitle)</Product>
+		<Authors>Dave Antoine</Authors>
 	</PropertyGroup>
 
 	<ItemGroup>
-	  <Content Include="Resources\app.ico" />
+	  <Resource Include="Resources\app.ico" />
+	  <Resource Include="Resources\no_artwork.png" />
 	</ItemGroup>
 
   <ItemGroup>

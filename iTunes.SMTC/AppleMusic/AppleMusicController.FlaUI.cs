@@ -1,7 +1,5 @@
 ﻿using FlaUI.Core.AutomationElements;
 using FlaUI.Core.Conditions;
-using FlaUI.Core.Input;
-using FlaUI.UIA3;
 using iTunes.SMTC.AppleMusic.Model;
 using iTunes.SMTC.Utils;
 using System.Diagnostics;
@@ -11,8 +9,8 @@ using System.Diagnostics;
 using System.Text;
 #endif
 using Windows.Media;
-using Windows.Storage;
 using Windows.Storage.Streams;
+using Button = FlaUI.Core.AutomationElements.Button;
 
 namespace iTunes.SMTC.AppleMusic
 {
@@ -30,7 +28,7 @@ namespace iTunes.SMTC.AppleMusic
         private AMPlayerInfo GetAMPlayerInfo()
         {
             // Poll for Apple Music window
-            using var app = AMWindow.GetWindow();
+            var app = AMWindow.GetWindow();
             var window = app.Window;
             var info = new AMPlayerInfo();
 
@@ -58,7 +56,7 @@ namespace iTunes.SMTC.AppleMusic
                     var skipBackBtn = content?.FindFirstDescendant(cf => cf.ByAutomationId("TransportControl_SkipBack"))?.AsButton();
                     var playPauseStopBtn = content?.FindFirstDescendant(cf => cf.ByAutomationId("TransportControl_PlayPauseStop"))?.AsButton();
                     var skipFwdBtn = content?.FindFirstDescendant(cf => cf.ByAutomationId("TransportControl_SkipForward"))?.AsButton();
-                    var repeatBtn = content?.FindFirstDescendant(cf => cf.ByAutomationId("RepeatButton"))?.AsToggleButton();
+                    var repeatBtn = content?.FindFirstDescendant(cf => cf.ByAutomationId("RepeatButton"))?.AsButton();
 
                     //var thumbnailHoverGrid = content?.FindFirstDescendant(cf => cf.ByAutomationId("ThumbnailHoverGrid"));
                     var mediaTextDetails = content?.FindAllDescendants(cf => cf.ByAutomationId("ScrollingText").And(cf.ByClassName("TextBlock")));
@@ -109,13 +107,26 @@ namespace iTunes.SMTC.AppleMusic
 
                     if (repeatBtn != null && repeatBtn.IsAvailable && repeatBtn.IsEnabled)
                     {
-                        info.RepeatMode = repeatBtn.ToggleState switch
+                        if (repeatBtn.IsPatternSupported(repeatBtn.Automation.PatternLibrary.TogglePattern) && repeatBtn.AsToggleButton() is ToggleButton toggleBtn)
                         {
-                            FlaUI.Core.Definitions.ToggleState.Off => MediaPlaybackAutoRepeatMode.None,
-                            FlaUI.Core.Definitions.ToggleState.Indeterminate => MediaPlaybackAutoRepeatMode.Track,
-                            FlaUI.Core.Definitions.ToggleState.On => MediaPlaybackAutoRepeatMode.List,
-                            _ => MediaPlaybackAutoRepeatMode.None,
-                        };
+                            info.RepeatMode = toggleBtn.ToggleState switch
+                            {
+                                FlaUI.Core.Definitions.ToggleState.Off => MediaPlaybackAutoRepeatMode.None,
+                                FlaUI.Core.Definitions.ToggleState.Indeterminate => MediaPlaybackAutoRepeatMode.Track,
+                                FlaUI.Core.Definitions.ToggleState.On => MediaPlaybackAutoRepeatMode.List,
+                                _ => MediaPlaybackAutoRepeatMode.None,
+                            };
+                        }
+                        else
+                        {
+                            info.RepeatMode = repeatBtn.Name switch
+                            {
+                                "Do Not Repeat" => MediaPlaybackAutoRepeatMode.None,
+                                "Repeat One" => MediaPlaybackAutoRepeatMode.Track,
+                                "Repeat All" => MediaPlaybackAutoRepeatMode.List,
+                                _ => MediaPlaybackAutoRepeatMode.None,
+                            };
+                        }
                     }
                     else
                     {
@@ -513,7 +524,7 @@ namespace iTunes.SMTC.AppleMusic
         private void SendAMPlayerCommand(AppleMusicControlButtons button)
         {
             // Poll for Apple Music window
-            using var app = AMWindow.GetWindow();
+            var app = AMWindow.GetWindow();
             var window = app.Window;
 
             if (window != null)
@@ -553,17 +564,11 @@ namespace iTunes.SMTC.AppleMusic
                     case AppleMusicControlButtons.Repeat:
                         var repeatBtn = window.FindFirstChild(cf => cf.ByClassName("Microsoft.UI.Content.DesktopChildSiteBridge"))
                             ?.FindFirstDescendant(cf => cf.ByAutomationId("RepeatButton"))
-                            ?.AsToggleButton();
-                        repeatBtn?.Toggle();
+                            ?.AsButton();
+                        ToggleRepeatButton(repeatBtn);
 
                         // Update button state
-                        _systemMediaTransportControls.AutoRepeatMode = repeatBtn?.ToggleState switch
-                        {
-                            FlaUI.Core.Definitions.ToggleState.Off => MediaPlaybackAutoRepeatMode.None,
-                            FlaUI.Core.Definitions.ToggleState.Indeterminate => MediaPlaybackAutoRepeatMode.Track,
-                            FlaUI.Core.Definitions.ToggleState.On => MediaPlaybackAutoRepeatMode.List,
-                            _ => MediaPlaybackAutoRepeatMode.None,
-                        };
+                        _systemMediaTransportControls.AutoRepeatMode = GetRepeatButtonState(repeatBtn);
                         break;
                 }
             }
@@ -577,7 +582,7 @@ namespace iTunes.SMTC.AppleMusic
         internal void UpdateAMPlayerPlaybackPosition(double timeInSeconds)
         {
             // Poll for Apple Music window
-            using var app = AMWindow.GetWindow();
+            var app = AMWindow.GetWindow();
             var window = app.Window;
 
             if (window != null)
@@ -598,6 +603,51 @@ namespace iTunes.SMTC.AppleMusic
                     }
                 }
             }
+        }
+
+        private static void ToggleRepeatButton(Button repeatBtn)
+        {
+            if (repeatBtn != null && repeatBtn.IsAvailable && repeatBtn.IsEnabled)
+            {
+                if (repeatBtn.IsPatternSupported(repeatBtn.Automation.PatternLibrary.TogglePattern) && repeatBtn.AsToggleButton() is ToggleButton toggleBtn)
+                {
+                    toggleBtn.Toggle();
+                }
+                else
+                {
+                    // If TogglePattern is not supported, attempt to click the button to change its state
+                    repeatBtn.Invoke();
+                }
+            }
+        }
+
+        private static MediaPlaybackAutoRepeatMode GetRepeatButtonState(Button repeatBtn)
+        {
+            if (repeatBtn != null && repeatBtn.IsAvailable && repeatBtn.IsEnabled)
+            {
+                if (repeatBtn.IsPatternSupported(repeatBtn.Automation.PatternLibrary.TogglePattern) && repeatBtn.AsToggleButton() is ToggleButton toggleBtn)
+                {
+                    return toggleBtn.ToggleState switch
+                    {
+                        FlaUI.Core.Definitions.ToggleState.Off => MediaPlaybackAutoRepeatMode.None,
+                        FlaUI.Core.Definitions.ToggleState.Indeterminate => MediaPlaybackAutoRepeatMode.Track,
+                        FlaUI.Core.Definitions.ToggleState.On => MediaPlaybackAutoRepeatMode.List,
+                        _ => MediaPlaybackAutoRepeatMode.None,
+                    };
+                }
+                else
+                {
+                    return repeatBtn.Name switch
+                    {
+                        "Do Not Repeat" => MediaPlaybackAutoRepeatMode.None,
+                        "Repeat One" => MediaPlaybackAutoRepeatMode.Track,
+                        "Repeat All" => MediaPlaybackAutoRepeatMode.List,
+                        _ => MediaPlaybackAutoRepeatMode.None,
+                    };
+                }
+            }
+
+            return MediaPlaybackAutoRepeatMode.None;
         }
 
         private static bool IsMiniPlayer(Window window)
