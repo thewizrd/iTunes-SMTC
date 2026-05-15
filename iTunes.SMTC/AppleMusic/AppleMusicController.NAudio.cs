@@ -58,24 +58,34 @@ namespace iTunes.SMTC.AppleMusic
                     MMAudioSessionManager = MMDevice.AudioSessionManager;
                     MMAudioSessionManager.OnSessionCreated += MMAudioSessionManager_OnSessionCreated;
 
-                    var amplProcess = Process.GetProcessesByName(AUDIO_SESSION_PROCESS)?.FirstOrDefault();
+                    var amplProcesses = Process.GetProcessesByName(AUDIO_SESSION_PROCESS);
 
-                    if (amplProcess != null)
+                    for (int i = 0; i < amplProcesses.Length; i++)
                     {
-                        var sessions = MMAudioSessionManager.Sessions;
+                        var amplProcess = amplProcesses[i];
+                        var sessionFound = false;
 
-                        for (int i = 0; i < sessions.Count; i++)
+                        if (amplProcess != null)
                         {
-                            var session = sessions[i];
+                            var sessions = MMAudioSessionManager.Sessions;
 
-                            if (session.GetProcessID == amplProcess.Id && session.State == AudioSessionState.AudioSessionStateActive)
+                            for (int j = 0; j < sessions.Count; j++)
                             {
-                                MMAudioSession = session;
-                                break;
+                                var session = sessions[j];
+
+                                if (session.GetProcessID == amplProcess.Id && session.AudioMeterInformation?.MasterPeakValue > 0)
+                                {
+                                    MMAudioSession = session;
+                                    sessionFound = true;
+                                    break;
+                                }
+                            }
+
+                            if (sessionFound)
+                            {
+                                LoadAudioSession();
                             }
                         }
-
-                        LoadAudioSession();
                     }
                 }
             }
@@ -83,15 +93,21 @@ namespace iTunes.SMTC.AppleMusic
 
         private void MMAudioSessionManager_OnSessionCreated(object sender, IAudioSessionControl newSession)
         {
-            var amplProcess = Process.GetProcessesByName(AUDIO_SESSION_PROCESS)?.FirstOrDefault();
+            var amplProcesses = Process.GetProcessesByName(AUDIO_SESSION_PROCESS);
 
-            if (amplProcess != null && newSession is AudioSessionControl ctrl && ctrl.GetProcessID == amplProcess.Id && ctrl.State == AudioSessionState.AudioSessionStateActive)
+            for (int i = 0; i < amplProcesses.Length; i++)
             {
-                UnloadAudioSession();
+                var amplProcess = amplProcesses[i];
 
-                MMAudioSession = ctrl;
+                if (newSession is AudioSessionControl ctrl && ctrl.GetProcessID == amplProcess.Id && ctrl.State == AudioSessionState.AudioSessionStateActive)
+                {
+                    UnloadAudioSession();
 
-                LoadAudioSession();
+                    MMAudioSession = ctrl;
+
+                    LoadAudioSession();
+                    break;
+                }
             }
         }
 
@@ -217,7 +233,7 @@ namespace iTunes.SMTC.AppleMusic
 
         public void OnGroupingParamChanged(ref Guid groupingId) { }
 
-        public void OnStateChanged(AudioSessionState state) 
+        public void OnStateChanged(AudioSessionState state)
         {
             // Find the active session
             if (state != AudioSessionState.AudioSessionStateActive && MMDeviceEnumerator != null)
