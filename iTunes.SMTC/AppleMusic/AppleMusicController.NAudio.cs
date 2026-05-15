@@ -99,7 +99,7 @@ namespace iTunes.SMTC.AppleMusic
             {
                 var amplProcess = amplProcesses[i];
 
-                if (newSession is AudioSessionControl ctrl && ctrl.GetProcessID == amplProcess.Id && ctrl.State == AudioSessionState.AudioSessionStateActive)
+                if (newSession is AudioSessionControl ctrl && ctrl.GetProcessID == amplProcess.Id && ctrl.AudioMeterInformation?.MasterPeakValue > 0)
                 {
                     UnloadAudioSession();
 
