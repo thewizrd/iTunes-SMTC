@@ -1,11 +1,9 @@
 ﻿using iTunes.SMTC.AppleMusic.Model;
 using iTunes.SMTC.Utils;
 using NPSMLib;
-using System.Diagnostics;
 using Windows.Media;
 using Windows.Storage;
 using Windows.Storage.Streams;
-using Windows.System;
 
 namespace iTunes.SMTC.AppleMusic
 {
@@ -191,6 +189,9 @@ namespace iTunes.SMTC.AppleMusic
                     ResetArtworkToken();
                     var token = artworkCts.Token;
 
+                    var artworkTask = new TaskCompletionSource<bool>();
+                    _currentArtworkSaveOperation = artworkTask.Task;
+
                     ArtworkDispatcher.TryEnqueue(async () =>
                     {
                         if (token.IsCancellationRequested) return;
@@ -201,7 +202,7 @@ namespace iTunes.SMTC.AppleMusic
                         {
                             if (token.IsCancellationRequested) return;
 
-                            updater.Thumbnail = RandomAccessStreamReference.CreateFromFile(file);
+                            updater.Thumbnail = RandomAccessStreamReference.CreateFromStream(await thumbnailStream.CopyToRandomAccessStream());
 
                             if (_npsmInfo.TrackData != null)
                             {
@@ -221,6 +222,8 @@ namespace iTunes.SMTC.AppleMusic
                         {
                             SentrySdk.CaptureException(ex);
                         }
+
+                        artworkTask.SetResult(true);
                     });
                 }
 
@@ -316,7 +319,7 @@ namespace iTunes.SMTC.AppleMusic
                         {
                             if (Settings.ShowTrackToast)
                             {
-                                ShowToastNotification(_currentTrack);
+                                _ = ShowToastNotification(_currentTrack);
                             }
                         }
 
@@ -343,7 +346,7 @@ namespace iTunes.SMTC.AppleMusic
                         {
                             if (Settings.ShowTrackToast)
                             {
-                                ShowToastNotification(_currentTrack);
+                                _ = ShowToastNotification(_currentTrack);
                             }
 
                             // Skip empty track events

@@ -299,13 +299,16 @@ namespace iTunes.SMTC.AppleMusic
 
                             try
                             {
+                                var artworkTask = new TaskCompletionSource<bool>();
+                                _currentArtworkSaveOperation = artworkTask.Task;
+
                                 ArtworkDispatcher.TryEnqueue(async () =>
                                 {
                                     if (token.IsCancellationRequested) return;
 
                                     using var memoryStream = new MemoryStream(buf, false);
                                     var file = await SaveArtwork(memoryStream);
-                                    updater.Thumbnail = RandomAccessStreamReference.CreateFromFile(file);
+                                    updater.Thumbnail = RandomAccessStreamReference.CreateFromStream(await memoryStream.CopyToRandomAccessStream());
                                     updater.Update();
 
                                     if (token.IsCancellationRequested) return;
@@ -314,15 +317,21 @@ namespace iTunes.SMTC.AppleMusic
                                     {
                                         ArtworkChanged?.Invoke(this, new ArtworkModel { Artwork = await updater.Thumbnail.ToBytes() });
                                     }
+
+                                    artworkTask.SetResult(true);
                                 });
                             }
                             catch
                             {
+                                var artworkTask = new TaskCompletionSource<bool>();
+                                _currentArtworkSaveOperation = artworkTask.Task;
+
                                 ArtworkDispatcher.TryEnqueue(async () =>
                                 {
                                     if (token.IsCancellationRequested) return;
 
                                     await SaveArtwork(null);
+                                    artworkTask.SetResult(true);
                                 });
                             }
                         }
@@ -331,12 +340,16 @@ namespace iTunes.SMTC.AppleMusic
                             ResetArtworkToken();
                             var token = artworkCts.Token;
 
+                            var artworkTask = new TaskCompletionSource<bool>();
+                            _currentArtworkSaveOperation = artworkTask.Task;
+
                             ArtworkDispatcher.TryEnqueue(async () =>
                             {
                                 if (token.IsCancellationRequested) return;
 
-                                var file = await SaveArtwork(MediaPlaybackSource.GetThumbnailStream());
-                                updater.Thumbnail = RandomAccessStreamReference.CreateFromFile(file);
+                                var stream = MediaPlaybackSource.GetThumbnailStream();
+                                var file = await SaveArtwork(stream);
+                                updater.Thumbnail = RandomAccessStreamReference.CreateFromStream(await stream.CopyToRandomAccessStream());
                                 updater.Update();
 
                                 if (info.TrackData != null)
@@ -350,6 +363,8 @@ namespace iTunes.SMTC.AppleMusic
                                 {
                                     ArtworkChanged?.Invoke(this, new ArtworkModel { Artwork = info?.TrackData?.Artwork ?? await updater.Thumbnail.ToBytes() });
                                 }
+
+                                artworkTask.SetResult(true);
                             });
                         }
                         else
@@ -357,11 +372,15 @@ namespace iTunes.SMTC.AppleMusic
                             ResetArtworkToken();
                             var token = artworkCts.Token;
 
+                            var artworkTask = new TaskCompletionSource<bool>();
+                            _currentArtworkSaveOperation = artworkTask.Task;
+
                             ArtworkDispatcher.TryEnqueue(async () =>
                             {
                                 if (token.IsCancellationRequested) return;
 
                                 await SaveArtwork(null);
+                                artworkTask.SetResult(true);
                             });
                         }
                     }
@@ -376,6 +395,9 @@ namespace iTunes.SMTC.AppleMusic
                             ResetArtworkToken();
                             var token = artworkCts.Token;
 
+                            var artworkTask = new TaskCompletionSource<bool>();
+                            _currentArtworkSaveOperation = artworkTask.Task;
+
                             ArtworkDispatcher.TryEnqueue(async () =>
                             {
                                 if (token.IsCancellationRequested) return;
@@ -383,6 +405,7 @@ namespace iTunes.SMTC.AppleMusic
                                 var file = await SaveArtwork(null);
 
                                 updater.Thumbnail = RandomAccessStreamReference.CreateFromFile(file);
+                                artworkTask.SetResult(true);
                             });
                         }
 
@@ -406,7 +429,7 @@ namespace iTunes.SMTC.AppleMusic
                 {
                     if (Settings.ShowTrackToast)
                     {
-                        ShowToastNotification(info.TrackData);
+                        _ = ShowToastNotification(info.TrackData);
                     }
 
                     if (trackChanged && (prevTrack != null || _currentTrack != null))

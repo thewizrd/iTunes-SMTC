@@ -29,6 +29,8 @@ namespace iTunes.SMTC.AppleMusic
         private CancellationTokenSource toastCts = null;
         private CancellationTokenSource artworkCts = null;
 
+        private Task _currentArtworkSaveOperation = null;
+
         public AppleMusicController() : base()
         {
             ArtworkDispatcherCtrl = DispatcherQueueController.CreateOnDedicatedThread();
@@ -393,10 +395,11 @@ namespace iTunes.SMTC.AppleMusic
             return file;
         }
 
-        private void ShowToastNotification(TrackMetadata track)
+        private async Task ShowToastNotification(TrackMetadata track)
         {
             if (track != null)
             {
+
                 ResetToastToken();
                 var token = toastCts.Token;
 
@@ -405,6 +408,12 @@ namespace iTunes.SMTC.AppleMusic
                     try
                     {
                         await Task.Delay(100, token);
+
+                        // Wait for any pending artwork save operation to complete
+                        if (_currentArtworkSaveOperation != null)
+                        {
+                            await _currentArtworkSaveOperation.WaitAsync(token);
+                        }
                     }
                     catch { }
 
