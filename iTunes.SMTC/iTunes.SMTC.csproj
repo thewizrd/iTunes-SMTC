@@ -2,7 +2,7 @@
 
 	<PropertyGroup>
 		<OutputType>WinExe</OutputType>
-		<TargetFramework>net8.0-windows10.0.17763.0</TargetFramework>
+		<TargetFramework>net11.0-windows10.0.17763.0</TargetFramework>
 		<Platforms>x86;x64</Platforms>
 		<RuntimeIdentifiers>win-x86;win-x64</RuntimeIdentifiers>
 		<Nullable>disable</Nullable>
@@ -33,12 +33,12 @@
 		<PackageReference Include="FlaUI.UIA3" Version="5.0.0" />
 		<PackageReference Include="Makaretu.Dns.Multicast" Version="0.27.0" />
 		<PackageReference Include="Newtonsoft.Json" Version="13.0.4" />
-    <PackageReference Include="Sentry" Version="6.5.0" />
-		<PackageReference Include="Microsoft.Extensions.Hosting" Version="10.0.8" />
+    <PackageReference Include="Sentry" Version="7.1.0" />
+		<PackageReference Include="Microsoft.Extensions.Hosting" Version="11.0.1" />
 		<PackageReference Include="Microsoft.Toolkit.Uwp.Notifications" Version="7.1.3" />
-		<PackageReference Include="NAudio" Version="2.3.0" />
+		<PackageReference Include="NAudio" Version="3.4.0" />
 		<PackageReference Include="NPSMLib" Version="0.9.14" />
-		<PackageReference Include="Swashbuckle.AspNetCore" Version="10.1.7" />
+		<PackageReference Include="Swashbuckle.AspNetCore" Version="11.0.1" />
 		<PackageReference Include="TaskScheduler" Version="2.12.2" />
     <PackageReference Include="TimberLog" Version="2.0.0" />
 	</ItemGroup>
