@@ -1,4 +1,5 @@
 ﻿using iTunes.SMTC.AppleMusic.Model;
+using iTunes.SMTC.Logging;
 using iTunes.SMTC.Utils;
 using NAudio.CoreAudioApi;
 using NAudio.CoreAudioApi.Interfaces;
@@ -34,7 +35,7 @@ namespace iTunes.SMTC.AppleMusic
                 }
                 catch (Exception ex)
                 {
-                    SentrySdk.CaptureException(ex);
+                    Logger.Error(TAG, ex, "Error starting NAudio service");
                 }
             }
         }
@@ -139,7 +140,7 @@ namespace iTunes.SMTC.AppleMusic
                 }
                 catch (Exception ex)
                 {
-                    SentrySdk.CaptureException(ex);
+                    Logger.Error(TAG, ex, "Error stopping NAudio service");
                 }
             }
 
@@ -166,7 +167,7 @@ namespace iTunes.SMTC.AppleMusic
             }
             catch (Exception ex)
             {
-                SentrySdk.CaptureException(ex);
+                Logger.Error(TAG, ex, "Error unloading NAudio session");
             }
 
             MMDevice = null;

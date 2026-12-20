@@ -1,4 +1,5 @@
 using iTunes.SMTC.Keys;
+using iTunes.SMTC.Logging;
 using Sentry.Extensibility;
 using Sentry.Protocol;
 using System.Net;
@@ -44,6 +45,7 @@ namespace iTunes.SMTC
 
                 using (SentrySdk.Init(sentryOptions))
                 {
+                    Logger.Init();
                     Application.Run(new SettingsUi());
                 }
             }

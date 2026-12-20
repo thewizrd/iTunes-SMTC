@@ -1,4 +1,5 @@
 ﻿using iTunes.SMTC.AppleMusic.Model;
+using iTunes.SMTC.Logging;
 using iTunes.SMTC.Utils;
 using Microsoft.Toolkit.Uwp.Notifications;
 using System.Diagnostics;
@@ -11,6 +12,8 @@ namespace iTunes.SMTC.AppleMusic
 {
     public partial class AppleMusicController : BaseController
     {
+        private const string TAG = nameof(AppleMusicController);
+
         private bool _isPlaying = false;
         private bool _metadataEmpty = false;
         private TrackMetadata _currentTrack;
@@ -123,7 +126,7 @@ namespace iTunes.SMTC.AppleMusic
                 }
                 catch (Exception ex)
                 {
-                    SentrySdk.CaptureException(ex);
+                    Logger.Error(TAG, ex, "Error updating status");
                 }
             };
 
@@ -366,7 +369,7 @@ namespace iTunes.SMTC.AppleMusic
                 }
                 catch (Exception ex)
                 {
-                    SentrySdk.CaptureException(ex);
+                    Logger.Error(TAG, ex, "Error creating artwork file");
                 }
             }
 
@@ -389,7 +392,7 @@ namespace iTunes.SMTC.AppleMusic
             }
             catch (Exception ex)
             {
-                SentrySdk.CaptureException(ex);
+                Logger.Error(TAG, ex, "Error creating saving file");
             }
 
             return file;

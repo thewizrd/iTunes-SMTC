@@ -1,4 +1,5 @@
 ﻿using iTunes.SMTC.AppleMusic.Model;
+using iTunes.SMTC.Logging;
 using iTunes.SMTC.Utils;
 using NPSMLib;
 using Windows.Media;
@@ -31,7 +32,7 @@ namespace iTunes.SMTC.AppleMusic
             }
             catch (Exception ex)
             {
-                SentrySdk.CaptureException(ex);
+                Logger.Error(TAG, ex, "Error starting NPSM service");
                 // Fallback
                 _statusTimer?.Start();
             }
@@ -108,7 +109,7 @@ namespace iTunes.SMTC.AppleMusic
                 }
                 catch (Exception ex)
                 {
-                    SentrySdk.CaptureException(ex);
+                    Logger.Error(TAG, ex, "Error stopping NPSM service");
                 }
             }
 
@@ -127,7 +128,7 @@ namespace iTunes.SMTC.AppleMusic
                 }
                 catch (Exception ex)
                 {
-                    SentrySdk.CaptureException(ex);
+                    Logger.Error(TAG, ex, "Error unloading NPSM session");
                 }
             }
 
@@ -220,7 +221,7 @@ namespace iTunes.SMTC.AppleMusic
                         }
                         catch (Exception ex)
                         {
-                            SentrySdk.CaptureException(ex);
+                            Logger.Error(TAG, ex, "Error saving NPSM artwork");
                         }
 
                         artworkTask.SetResult(true);
