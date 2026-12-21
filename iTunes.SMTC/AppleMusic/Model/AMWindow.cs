@@ -1,15 +1,32 @@
 ﻿using FlaUI.Core.AutomationElements;
-using FlaUI.Core.Input;
+using FlaUI.Core.Definitions;
 using FlaUI.UIA3;
 using System.Diagnostics;
-using Application = FlaUI.Core.Application;
+using System.Runtime.InteropServices;
 
 namespace iTunes.SMTC.AppleMusic.Model
 {
 #nullable enable
     public sealed class AMWindow
     {
+        private const uint WM_NULL = 0x0000;
+        private const uint SMTO_ABORTIFHUNG = 0x0002;
+        private const uint RESPONSIVENESS_TIMEOUT_MS = 500;
+
+        [DllImport("user32.dll", SetLastError = true, CharSet = CharSet.Auto)]
+        private static extern IntPtr SendMessageTimeout(
+            IntPtr hWnd,
+            uint msg,
+            UIntPtr wParam,
+            IntPtr lParam,
+            uint flags,
+            uint timeout,
+            out UIntPtr lpdwResult);
+
+        private readonly UIA3Automation _automation;
         private Window? window;
+
+        public IntPtr WindowHandle { get; private set; }
 
         public Window? Window
         {
@@ -24,46 +41,106 @@ namespace iTunes.SMTC.AppleMusic.Model
             }
         }
 
-        public static AMWindow GetWindow()
+        public static UIA3Automation CreateAutomation()
         {
-            return new AMWindow();
+            return new UIA3Automation()
+            {
+                ConnectionTimeout = TimeSpan.FromMilliseconds(1000),
+                TransactionTimeout = TimeSpan.FromMilliseconds(2500),
+                ConnectionRecoveryBehavior = ConnectionRecoveryBehaviorOptions.Enabled
+            };
         }
 
-        private AMWindow()
+        public static AMWindow GetWindow(UIA3Automation automation)
         {
+            return new AMWindow(automation);
+        }
+
+        private AMWindow(UIA3Automation automation)
+        {
+            _automation = automation;
             FindAppleMusicWindow();
         }
 
         private void FindAppleMusicWindow()
         {
-            if (window == null)
+            if (window != null)
             {
-                try
+                return;
+            }
+
+            Process[]? processes = null;
+            try
+            {
+                processes = Process.GetProcessesByName("AppleMusic");
+
+                IntPtr targetHwnd = IntPtr.Zero;
+                foreach (var p in processes)
                 {
-                    var processes = Process.GetProcessesByName("AppleMusic");
-
-                    // Check if app window is available and responding
-                    var process = processes.FirstOrDefault(p => p.MainWindowHandle != IntPtr.Zero && p.Responding);
-
-                    if (process != null)
+                    try
                     {
-                        var application = Application.Attach(process);
-
-                        if (Wait.UntilResponsive(application.MainWindowHandle, TimeSpan.FromSeconds(5)))
+                        var hwnd = p.MainWindowHandle;
+                        if (hwnd != IntPtr.Zero && IsWindowResponsive(hwnd))
                         {
-                            using var automation = new UIA3Automation();
-                            var window = application.GetMainWindow(automation, waitTimeout: TimeSpan.FromSeconds(5));
+                            targetHwnd = hwnd;
+                            break;
+                        }
+                    }
+                    catch
+                    {
+                        // Process may have exited or be inaccessible
+                    }
+                }
 
-                            if ((window?.Name == "Apple Music" && window.ClassName == "WinUIDesktopWin32WindowClass") ||
-                                window?.Name == "MiniPlayer" || window?.Name == "Mini Player")
-                            {
-                                this.window = window;
-                            }
+                if (targetHwnd != IntPtr.Zero)
+                {
+                    var element = _automation.FromHandle(targetHwnd);
+                    var candidate = element?.AsWindow();
+
+                    if (candidate != null)
+                    {
+                        var name = candidate.Name;
+                        if ((name == "Apple Music" && candidate.ClassName == "WinUIDesktopWin32WindowClass") ||
+                            name == "MiniPlayer" || name == "Mini Player")
+                        {
+                            this.window = candidate;
+                            this.WindowHandle = targetHwnd;
                         }
                     }
                 }
-                catch (TimeoutException) { }
             }
+            catch
+            {
+                // Window may be unavailable, closed, or unresponsive
+                this.window = null;
+            }
+            finally
+            {
+                if (processes != null)
+                {
+                    foreach (var p in processes)
+                    {
+                        p.Dispose();
+                    }
+                }
+            }
+        }
+
+        internal static bool IsWindowResponsive(IntPtr hwnd)
+        {
+            if (hwnd == IntPtr.Zero)
+            {
+                return false;
+            }
+
+            return SendMessageTimeout(
+                hwnd,
+                WM_NULL,
+                UIntPtr.Zero,
+                IntPtr.Zero,
+                SMTO_ABORTIFHUNG,
+                RESPONSIVENESS_TIMEOUT_MS,
+                out _) != IntPtr.Zero;
         }
     }
 #nullable restore

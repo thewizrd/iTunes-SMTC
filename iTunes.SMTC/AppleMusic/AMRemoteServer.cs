@@ -99,7 +99,7 @@ namespace iTunes.SMTC.AppleMusic
                 serverHandle = host.Start();
 
                 // Local server info
-                var ipAddr = GetLocalIPAddress();
+                var ipAddr = GetLocalIPAddress() ?? IPAddress.Loopback;
                 var port = GetServerPort(serverHandle as IHost);
 
                 if (mDnsDiscovery != null)
@@ -112,7 +112,7 @@ namespace iTunes.SMTC.AppleMusic
                 }
 
                 // Advertise service
-                var service = new ServiceProfile("am-remote", "_itunes-smtc._tcp", (ushort)port, ipAddr != null ? ImmutableList.Create(ipAddr) : null);
+                var service = new ServiceProfile("am-remote", "_itunes-smtc._tcp", (ushort)port, ImmutableList.Create(ipAddr));
                 service.AddProperty("hostname", ipAddr.ToString());
                 service.AddProperty("port", port.ToString());
                 service.AddProperty("uri", "/api/am-remote");

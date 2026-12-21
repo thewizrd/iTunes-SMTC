@@ -41,7 +41,14 @@ namespace iTunes.SMTC.iTunes.Model
                 // TODO: free unmanaged resources (unmanaged objects) and override finalizer
                 if (Artwork != null)
                 {
-                    Marshal.FinalReleaseComObject(Artwork);
+                    try
+                    {
+                        Marshal.FinalReleaseComObject(Artwork);
+                    }
+                    catch
+                    {
+                        // COM object may already be released or disconnected
+                    }
                 }
                 // TODO: set large fields to null
                 Artwork = null;

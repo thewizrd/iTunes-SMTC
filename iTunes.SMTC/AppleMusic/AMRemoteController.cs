@@ -172,19 +172,36 @@ namespace iTunes.SMTC.AppleMusic
 
         private static void PublishEvent(EventMessage @event)
         {
-            Task.Factory.StartNew(async () =>
+            if (sClients.IsEmpty)
             {
+                return;
+            }
+
+            Task.Run(async () =>
+            {
+                var data = JsonSerializer.Serialize(@event, sSerializerOptions.Value);
+
                 foreach (var item in sClients)
                 {
                     var client = item.Value;
+                    if (client == null)
+                    {
+                        sClients.TryRemove(item.Key, out _);
+                        continue;
+                    }
 
-                    var data = JsonSerializer.Serialize(@event, sSerializerOptions.Value);
-
-                    await client?.WriteLineAsync($"data: {data}");
-                    client?.WriteLine(); // data terminator (required)
-                    await client?.FlushAsync();
+                    try
+                    {
+                        await client.WriteLineAsync($"data: {data}");
+                        await client.WriteLineAsync(); // data terminator (required)
+                        await client.FlushAsync();
+                    }
+                    catch
+                    {
+                        sClients.TryRemove(item.Key, out _);
+                    }
                 }
-            }, CancellationToken.None, TaskCreationOptions.LongRunning, TaskScheduler.Default);
+            });
         }
 
         public void Dispose()

@@ -1,9 +1,13 @@
-﻿using FlaUI.Core.AutomationElements;
+﻿using FlaUI.Core;
+using FlaUI.Core.AutomationElements;
 using FlaUI.Core.Conditions;
+using FlaUI.Core.Definitions;
+using FlaUI.UIA3;
 using iTunes.SMTC.AppleMusic.Model;
+using iTunes.SMTC.Logging;
 using iTunes.SMTC.Utils;
 using System.Diagnostics;
-
+using System.Runtime.InteropServices;
 
 #if DEBUG || UNPACKAGEDDEBUG
 using System.Text;
@@ -16,6 +20,15 @@ namespace iTunes.SMTC.AppleMusic
 {
     public partial class AppleMusicController
     {
+        private const int COR_E_TIMEOUT = unchecked((int)0x80131505);
+
+        private readonly object _flaUiLock = new();
+        private UIA3Automation _flaUiAutomation;
+        private AutomationElement _cachedTransportBar;
+        private IntPtr _cachedTransportBarHwnd;
+        private string _cachedTransportBarWindowName;
+        private DateTime _flaUiBackoffUntil = DateTime.MinValue;
+
         internal enum AppleMusicControlButtons
         {
             Shuffle,
@@ -25,190 +38,556 @@ namespace iTunes.SMTC.AppleMusic
             Repeat
         }
 
-        private AMPlayerInfo GetAMPlayerInfo()
+        private UIA3Automation GetOrCreateAutomation()
         {
-            // Poll for Apple Music window
-            var app = AMWindow.GetWindow();
-            var window = app.Window;
-            var info = new AMPlayerInfo();
+            return _flaUiAutomation ??= AMWindow.CreateAutomation();
+        }
 
-            if (window != null)
+        private void ClearTransportBarCache()
+        {
+            _cachedTransportBar = null;
+            _cachedTransportBarHwnd = IntPtr.Zero;
+            _cachedTransportBarWindowName = null;
+        }
+
+        private void ResetAutomation()
+        {
+            ClearTransportBarCache();
+
+            try
+            {
+                _flaUiAutomation?.Dispose();
+            }
+            catch { }
+
+            _flaUiAutomation = null;
+        }
+
+        private void StopFlaUI()
+        {
+            if (Monitor.TryEnter(_flaUiLock, 2000))
             {
                 try
                 {
-                    // Main Window Content
-                    var content = window.FindFirstChild(cf => cf.ByClassName("Microsoft.UI.Content.DesktopChildSiteBridge"));
-
-                    if (content == null)
-                    {
-                        // Window is available but may be offscreen or on another virtual desktop
-                        return null;
-                    }
-
-#if DEBUG || UNPACKAGEDDEBUG
-                    //var volumeBtn = content?.FindFirstDescendant(cf => cf.ByAutomationId("VolumeButton"))?.AsButton();
-                    //volumeBtn?.Invoke();
-                    //Wait.UntilInputIsProcessed(TimeSpan.FromSeconds(5));
-                    //LookForChildrenAndDescendants(window);
-#endif
-
-                    var shuffleBtn = content?.FindFirstDescendant(cf => cf.ByAutomationId("ShuffleButton"))?.AsToggleButton();
-                    var skipBackBtn = content?.FindFirstDescendant(cf => cf.ByAutomationId("TransportControl_SkipBack"))?.AsButton();
-                    var playPauseStopBtn = content?.FindFirstDescendant(cf => cf.ByAutomationId("TransportControl_PlayPauseStop"))?.AsButton();
-                    var skipFwdBtn = content?.FindFirstDescendant(cf => cf.ByAutomationId("TransportControl_SkipForward"))?.AsButton();
-                    var repeatBtn = content?.FindFirstDescendant(cf => cf.ByAutomationId("RepeatButton"))?.AsButton();
-
-                    //var thumbnailHoverGrid = content?.FindFirstDescendant(cf => cf.ByAutomationId("ThumbnailHoverGrid"));
-                    var mediaTextDetails = content?.FindAllDescendants(cf => cf.ByAutomationId("ScrollingText").And(cf.ByClassName("TextBlock")));
-                    var mediaDetailCount = mediaTextDetails?.Length ?? 0;
-
-                    if (mediaDetailCount == 2)
-                    {
-                        var artistAlbumTitles = mediaTextDetails[1].Name?.Split(" — ");
-
-                        info.TrackData = new TrackMetadata()
-                        {
-                            Name = mediaTextDetails[0].Name,
-                            Artist = artistAlbumTitles.FirstOrDefault(),
-                            Album = artistAlbumTitles.ElementAtOrDefault(1)
-                        };
-
-                        /*
-                        try
-                        {
-                            info.TrackData.Artwork = thumbnailHoverGrid?.Capture()?.ToBytes();
-                        }
-                        catch { }
-                        */
-                    }
-
-                    info.ShuffleEnabled = shuffleBtn != null && shuffleBtn.IsAvailable && shuffleBtn.IsEnabled && shuffleBtn.ToggleState == FlaUI.Core.Definitions.ToggleState.On;
-
-                    info.SkipBackEnabled = skipBackBtn != null && skipBackBtn.IsAvailable && skipBackBtn.IsEnabled;
-
-                    if (playPauseStopBtn != null && playPauseStopBtn.IsAvailable && playPauseStopBtn.IsEnabled)
-                    {
-                        info.IsPlaying = (playPauseStopBtn.Name == "Pause" || playPauseStopBtn.Name == "Stop");
-                        info.PlayPauseStopButtonState = playPauseStopBtn.Name switch
-                        {
-                            "Play" => PlayPauseStopButtonState.Play,
-                            "Pause" => PlayPauseStopButtonState.Pause,
-                            "Stop" => PlayPauseStopButtonState.Stop,
-                            _ => PlayPauseStopButtonState.Unknown,
-                        };
-                    }
-                    else
-                    {
-                        info.IsPlaying = false;
-                        info.PlayPauseStopButtonState = PlayPauseStopButtonState.Unknown;
-                    }
-
-                    info.SkipForwardEnabled = skipFwdBtn != null && skipFwdBtn.IsAvailable && skipFwdBtn.IsEnabled;
-
-                    if (repeatBtn != null && repeatBtn.IsAvailable && repeatBtn.IsEnabled)
-                    {
-                        if (repeatBtn.IsPatternSupported(repeatBtn.Automation.PatternLibrary.TogglePattern) && repeatBtn.AsToggleButton() is ToggleButton toggleBtn)
-                        {
-                            info.RepeatMode = toggleBtn.ToggleState switch
-                            {
-                                FlaUI.Core.Definitions.ToggleState.Off => MediaPlaybackAutoRepeatMode.None,
-                                FlaUI.Core.Definitions.ToggleState.Indeterminate => MediaPlaybackAutoRepeatMode.Track,
-                                FlaUI.Core.Definitions.ToggleState.On => MediaPlaybackAutoRepeatMode.List,
-                                _ => MediaPlaybackAutoRepeatMode.None,
-                            };
-                        }
-                        else
-                        {
-                            info.RepeatMode = repeatBtn.Name switch
-                            {
-                                "Do Not Repeat" => MediaPlaybackAutoRepeatMode.None,
-                                "Repeat One" => MediaPlaybackAutoRepeatMode.Track,
-                                "Repeat All" => MediaPlaybackAutoRepeatMode.List,
-                                _ => MediaPlaybackAutoRepeatMode.None,
-                            };
-                        }
-                    }
-                    else
-                    {
-                        info.RepeatMode = MediaPlaybackAutoRepeatMode.None;
-                    }
-
-                    // Track Duration info
-                    var progressSlider = content?.FindFirstDescendant(cf => cf.ByAutomationId("LCDScrubber").Or(new BoolCondition(IsMiniPlayer(window)).And(cf.ByAutomationId("Scrubber"))))?.AsSlider();
-                    if (progressSlider != null)
-                    {
-                        // Focus on slider to get time and duration
-                        //progressSlider.Focus();
-                        info.SeekEnabled = progressSlider.IsAvailable && progressSlider.IsEnabled;
-
-                        // Grab duration from slider (in seconds)
-                        if (info.TrackData != null)
-                            info.TrackData.Duration = (int)progressSlider.Maximum;
-                        info.TrackProgress = (int)progressSlider.Value;
-
-                        /*
-                        var currentTime = content?.FindFirstDescendant(cf => cf.ByAutomationId("CurrentTime"));
-                        var duration = content?.FindFirstDescendant(cf => cf.ByAutomationId("Duration"));
-
-                        if (!string.IsNullOrWhiteSpace(currentTime?.Name) && !string.IsNullOrWhiteSpace(duration?.Name))
-                        {
-                            // Time format: x:xx; x:xx:xx
-                            var currentTimeDur = ParseTime(currentTime.Name);
-                            var remainingDuration = ParseTime(duration.Name);
-
-                            var totalDuration = currentTimeDur + remainingDuration.Negate();
-
-                            info.TrackData.Duration = (int)totalDuration.TotalSeconds;
-                            info.TrackProgress = (int)currentTimeDur.TotalSeconds;
-                        }
-                        */
-                    }
-                    else
-                    {
-                        info.SeekEnabled = false;
-                    }
-
-                    if (content?.FindFirstDescendant(cf => cf.ByName("LIVE")) is not null)
-                    {
-                        info.IsRadio = true;
-                    }
-
-                    // Volume slider
-                    /*
-                    var volumeBtn = content?.FindFirstDescendant(cf => cf.ByAutomationId("VolumeButton"))?.AsButton();
-                    if (volumeBtn != null)
-                    {
-                        var popupHost = window.FindFirstChild(cf => cf.ByClassName("Microsoft.UI.Content.PopupWindowSiteBridge"));
-                        var volumeFlyout = popupHost?.FindFirstDescendant(cf => cf.ByAutomationId("VolumeFlyout"));
-                        var volumeSlider = volumeFlyout?.FindFirstDescendant(cf => cf.ByAutomationId("VolumeSlider"))?.AsSlider();
-
-                        if (volumeSlider == null)
-                        {
-                            // Click button to bring up volume flyout
-                            volumeBtn.Invoke();
-                            Wait.UntilInputIsProcessed();
-                            popupHost ??= window.FindFirstChild(cf => cf.ByClassName("Microsoft.UI.Content.PopupWindowSiteBridge"));
-                            volumeFlyout = popupHost?.FindFirstDescendant(cf => cf.ByAutomationId("VolumeFlyout"));
-                            volumeSlider = volumeFlyout?.FindFirstDescendant(cf => cf.ByAutomationId("VolumeSlider"))?.AsSlider();
-                        }
-
-                        if (volumeSlider != null)
-                        {
-                            info.VolumeState ??= new VolumeState();
-                            info.VolumeState.Volume = volumeSlider.Value;
-                            info.VolumeState.IsMuted = volumeSlider.Value == 0;
-                        }
-                    }
-                    */
-                    info.VolumeState = _currentVolume;
+                    ResetAutomation();
                 }
-                catch (Exception)
+                finally
                 {
-                    // may occur if window is no longer available or not responsive
+                    Monitor.Exit(_flaUiLock);
+                }
+            }
+            else
+            {
+                ResetAutomation();
+            }
+        }
+
+        private AutomationElement GetCachedOrDiscoverTransportBar(
+            UIA3Automation automation,
+            IntPtr hwnd,
+            Window window,
+            string windowName,
+            bool isMiniPlayer,
+            out List<AutomationElement> discoveredMatches)
+        {
+            discoveredMatches = null;
+
+            if (_cachedTransportBar != null &&
+                _cachedTransportBarHwnd == hwnd &&
+                _cachedTransportBarWindowName == windowName)
+            {
+                return _cachedTransportBar;
+            }
+
+            ClearTransportBarCache();
+
+            // Main Window Content
+            var content = window.FindFirstChild(cf => cf.ByClassName("Microsoft.UI.Content.DesktopChildSiteBridge"));
+            if (content == null)
+            {
+                // Window is available but may be offscreen or on another virtual desktop
+                return null;
+            }
+
+            if (isMiniPlayer)
+            {
+                _cachedTransportBar = content;
+                _cachedTransportBarHwnd = hwnd;
+                _cachedTransportBarWindowName = windowName;
+                return content;
+            }
+
+            var transportBar = DiscoverTransportBar(automation, content, out discoveredMatches);
+            if (transportBar != null && !ReferenceEquals(transportBar, content))
+            {
+                _cachedTransportBar = transportBar;
+                _cachedTransportBarHwnd = hwnd;
+                _cachedTransportBarWindowName = windowName;
+                return transportBar;
+            }
+
+            return null;
+        }
+
+        private static bool ShouldSkipSubtree(ControlType controlType, string className)
+        {
+            switch (controlType)
+            {
+                case ControlType.List:
+                case ControlType.ListItem:
+                case ControlType.DataGrid:
+                case ControlType.DataItem:
+                case ControlType.Table:
+                case ControlType.Tree:
+                case ControlType.TreeItem:
+                case ControlType.Document:
+                case ControlType.Menu:
+                case ControlType.MenuBar:
+                case ControlType.MenuItem:
+                case ControlType.ComboBox:
+                case ControlType.ScrollBar:
+                case ControlType.ToolTip:
+                case ControlType.Image:
+                case ControlType.Text:
+                case ControlType.Edit:
+                case ControlType.Slider:
+                case ControlType.Hyperlink:
+                case ControlType.CheckBox:
+                case ControlType.RadioButton:
+                case ControlType.Separator:
+                case ControlType.Thumb:
+                case ControlType.ProgressBar:
+                    return true;
+            }
+
+            if (!string.IsNullOrEmpty(className))
+            {
+                if (className.Contains("ListView", StringComparison.Ordinal) ||
+                    className.Contains("GridView", StringComparison.Ordinal) ||
+                    className.Contains("ItemsRepeater", StringComparison.Ordinal) ||
+                    className.Contains("WebView", StringComparison.Ordinal) ||
+                    className.Contains("FlipView", StringComparison.Ordinal))
+                {
+                    return true;
                 }
             }
 
-            return info;
+            return false;
+        }
+
+        private static AutomationElement FindLowestCommonAncestor(
+            AutomationElement a,
+            AutomationElement b,
+            Dictionary<AutomationElement, AutomationElement> parentMap)
+        {
+            var ancestors = new HashSet<AutomationElement>(ReferenceEqualityComparer.Instance);
+            var curr = a;
+            while (curr != null)
+            {
+                ancestors.Add(curr);
+                parentMap.TryGetValue(curr, out curr);
+            }
+
+            curr = b;
+            while (curr != null)
+            {
+                if (ancestors.Contains(curr))
+                {
+                    return curr;
+                }
+                parentMap.TryGetValue(curr, out curr);
+            }
+
+            return null;
+        }
+
+        /// <summary>
+        /// Walks the layout containers of Apple Music breadth-first while pruning large list/grid
+        /// subtrees so we locate the compact transport bar container without scanning thousands of
+        /// library/playlist elements.
+        /// </summary>
+        private static AutomationElement DiscoverTransportBar(
+            UIA3Automation automation,
+            AutomationElement content,
+            out List<AutomationElement> matches)
+        {
+            matches = new List<AutomationElement>(10);
+
+            const int maxDepth = 16;
+            const int maxVisitedContainers = 200;
+            const int maxDirectChildren = 40;
+
+            var parentMap = new Dictionary<AutomationElement, AutomationElement>(ReferenceEqualityComparer.Instance);
+            var queue = new Queue<(AutomationElement Element, int Depth)>();
+            queue.Enqueue((content, 0));
+
+            AutomationElement leftAnchor = null;
+            AutomationElement rightOrCenterAnchor = null;
+            int visitedContainers = 0;
+
+            var cacheRequest = new CacheRequest
+            {
+                TreeScope = TreeScope.Element,
+                AutomationElementMode = AutomationElementMode.Full
+            };
+            cacheRequest.Add(automation.PropertyLibrary.Element.AutomationId);
+            cacheRequest.Add(automation.PropertyLibrary.Element.ClassName);
+            cacheRequest.Add(automation.PropertyLibrary.Element.Name);
+            cacheRequest.Add(automation.PropertyLibrary.Element.ControlType);
+
+            using (cacheRequest.Activate())
+            {
+                while (queue.Count > 0 && visitedContainers < maxVisitedContainers)
+                {
+                    var (current, depth) = queue.Dequeue();
+                    visitedContainers++;
+
+                    AutomationElement[] children;
+                    try
+                    {
+                        children = current.FindAllChildren();
+                    }
+                    catch
+                    {
+                        continue;
+                    }
+
+                    if (children == null || children.Length == 0 || children.Length > maxDirectChildren)
+                    {
+                        continue;
+                    }
+
+                    foreach (var child in children)
+                    {
+                        parentMap[child] = current;
+
+                        var autoId = child.Properties.AutomationId.ValueOrDefault;
+                        var className = child.Properties.ClassName.ValueOrDefault;
+                        var controlType = child.Properties.ControlType.ValueOrDefault;
+                        var isMatchedTarget = false;
+
+                        switch (autoId)
+                        {
+                            case "ShuffleButton":
+                            case "TransportControl_SkipBack":
+                            case "TransportControl_PlayPauseStop":
+                            case "TransportControl_SkipForward":
+                            case "RepeatButton":
+                                matches.Add(child);
+                                leftAnchor ??= child;
+                                isMatchedTarget = true;
+                                break;
+                            case "VolumeButton":
+                                rightOrCenterAnchor = child;
+                                isMatchedTarget = true;
+                                break;
+                            case "LCDScrubber":
+                            case "Scrubber":
+                                matches.Add(child);
+                                rightOrCenterAnchor ??= child;
+                                isMatchedTarget = true;
+                                break;
+                            case "ScrollingText":
+                                if (className == "TextBlock")
+                                {
+                                    matches.Add(child);
+                                    rightOrCenterAnchor ??= child;
+                                    isMatchedTarget = true;
+                                }
+                                break;
+                            default:
+                                if (child.Properties.Name.ValueOrDefault == "LIVE")
+                                {
+                                    matches.Add(child);
+                                    rightOrCenterAnchor ??= child;
+                                    isMatchedTarget = true;
+                                }
+                                break;
+                        }
+
+                        if (!isMatchedTarget && depth < maxDepth && !ShouldSkipSubtree(controlType, className))
+                        {
+                            queue.Enqueue((child, depth + 1));
+                        }
+                    }
+
+                    if (leftAnchor != null && rightOrCenterAnchor != null)
+                    {
+                        var lca = FindLowestCommonAncestor(leftAnchor, rightOrCenterAnchor, parentMap);
+                        if (lca != null && !ReferenceEquals(lca, content))
+                        {
+                            return lca;
+                        }
+                    }
+                }
+            }
+
+            if (leftAnchor != null && rightOrCenterAnchor != null)
+            {
+                return FindLowestCommonAncestor(leftAnchor, rightOrCenterAnchor, parentMap);
+            }
+
+            return null;
+        }
+
+        private static AutomationElement[] QueryTransportBarElements(
+            UIA3Automation automation,
+            AutomationElement transportBar,
+            bool isMiniPlayer)
+        {
+            var cf = automation.ConditionFactory;
+
+            ConditionBase query = cf.ByAutomationId("ShuffleButton")
+                .Or(cf.ByAutomationId("TransportControl_SkipBack"))
+                .Or(cf.ByAutomationId("TransportControl_PlayPauseStop"))
+                .Or(cf.ByAutomationId("TransportControl_SkipForward"))
+                .Or(cf.ByAutomationId("RepeatButton"))
+                .Or(cf.ByAutomationId("ScrollingText").And(cf.ByClassName("TextBlock")))
+                .Or(cf.ByAutomationId("LCDScrubber"))
+                .Or(cf.ByName("LIVE"));
+
+            if (isMiniPlayer)
+            {
+                query = query.Or(cf.ByAutomationId("Scrubber"));
+            }
+
+            return transportBar.FindAllDescendants(query);
+        }
+
+        private AMPlayerInfo GetAMPlayerInfo(bool skipIfBusy = false)
+        {
+            if (skipIfBusy && DateTime.UtcNow < _flaUiBackoffUntil)
+            {
+                return null;
+            }
+
+            var lockTaken = skipIfBusy
+                ? Monitor.TryEnter(_flaUiLock)
+                : Monitor.TryEnter(_flaUiLock, 1000);
+
+            if (!lockTaken)
+            {
+                return null;
+            }
+
+            try
+            {
+                var automation = GetOrCreateAutomation();
+
+                // Poll for Apple Music window
+                var app = AMWindow.GetWindow(automation);
+                var window = app.Window;
+
+                if (window == null)
+                {
+                    ClearTransportBarCache();
+                    return null;
+                }
+
+                var windowName = window.Properties.Name.ValueOrDefault;
+                var isMiniPlayer = IsMiniPlayer(windowName);
+
+                var usedCache = _cachedTransportBar != null &&
+                    _cachedTransportBarHwnd == app.WindowHandle &&
+                    _cachedTransportBarWindowName == windowName;
+
+                var transportBar = GetCachedOrDiscoverTransportBar(
+                    automation,
+                    app.WindowHandle,
+                    window,
+                    windowName,
+                    isMiniPlayer,
+                    out var discoveredMatches);
+
+                IEnumerable<AutomationElement> matchedElements = null;
+
+                if (transportBar != null)
+                {
+                    try
+                    {
+                        matchedElements = QueryTransportBarElements(automation, transportBar, isMiniPlayer);
+                    }
+                    catch when (usedCache)
+                    {
+                        // Cached transport bar became stale; clear and rediscover once
+                        ClearTransportBarCache();
+                        transportBar = GetCachedOrDiscoverTransportBar(
+                            automation,
+                            app.WindowHandle,
+                            window,
+                            windowName,
+                            isMiniPlayer,
+                            out discoveredMatches);
+
+                        matchedElements = transportBar != null
+                            ? QueryTransportBarElements(automation, transportBar, isMiniPlayer)
+                            : discoveredMatches;
+                    }
+
+                    if (usedCache && (matchedElements == null || !matchedElements.Any()))
+                    {
+                        ClearTransportBarCache();
+                        transportBar = GetCachedOrDiscoverTransportBar(
+                            automation,
+                            app.WindowHandle,
+                            window,
+                            windowName,
+                            isMiniPlayer,
+                            out discoveredMatches);
+
+                        matchedElements = transportBar != null
+                            ? QueryTransportBarElements(automation, transportBar, isMiniPlayer)
+                            : discoveredMatches;
+                    }
+                }
+                else if (discoveredMatches?.Count > 0)
+                {
+                    matchedElements = discoveredMatches;
+                }
+                else
+                {
+                    return null;
+                }
+
+                ToggleButton shuffleBtn = null;
+                Button skipBackBtn = null;
+                Button playPauseStopBtn = null;
+                Button skipFwdBtn = null;
+                Button repeatBtn = null;
+                Slider progressSlider = null;
+                List<AutomationElement> mediaTextDetails = null;
+                bool isLive = false;
+
+                if (matchedElements != null)
+                {
+                    foreach (var el in matchedElements)
+                    {
+                        var autoId = el.Properties.AutomationId.ValueOrDefault;
+
+                        switch (autoId)
+                        {
+                            case "ShuffleButton":
+                                shuffleBtn ??= el.AsToggleButton();
+                                break;
+                            case "TransportControl_SkipBack":
+                                skipBackBtn ??= el.AsButton();
+                                break;
+                            case "TransportControl_PlayPauseStop":
+                                playPauseStopBtn ??= el.AsButton();
+                                break;
+                            case "TransportControl_SkipForward":
+                                skipFwdBtn ??= el.AsButton();
+                                break;
+                            case "RepeatButton":
+                                repeatBtn ??= el.AsButton();
+                                break;
+                            case "ScrollingText":
+                                if (el.Properties.ClassName.ValueOrDefault == "TextBlock")
+                                {
+                                    mediaTextDetails ??= new List<AutomationElement>(2);
+                                    mediaTextDetails.Add(el);
+                                }
+                                break;
+                            case "LCDScrubber":
+                                progressSlider ??= el.AsSlider();
+                                break;
+                            case "Scrubber" when isMiniPlayer:
+                                progressSlider ??= el.AsSlider();
+                                break;
+                            default:
+                                if (!isLive && el.Properties.Name.ValueOrDefault == "LIVE")
+                                {
+                                    isLive = true;
+                                }
+                                break;
+                        }
+                    }
+                }
+
+                var info = new AMPlayerInfo();
+
+                if (mediaTextDetails?.Count == 2)
+                {
+                    var artistAlbumTitles = mediaTextDetails[1].Properties.Name.ValueOrDefault?.Split(" — ");
+
+                    info.TrackData = new TrackMetadata()
+                    {
+                        Name = mediaTextDetails[0].Properties.Name.ValueOrDefault,
+                        Artist = artistAlbumTitles?.FirstOrDefault(),
+                        Album = artistAlbumTitles?.ElementAtOrDefault(1)
+                    };
+                }
+
+                info.ShuffleEnabled = shuffleBtn != null && shuffleBtn.IsAvailable && shuffleBtn.IsEnabled && shuffleBtn.ToggleState == FlaUI.Core.Definitions.ToggleState.On;
+
+                info.SkipBackEnabled = skipBackBtn != null && skipBackBtn.IsAvailable && skipBackBtn.IsEnabled;
+
+                if (playPauseStopBtn != null && playPauseStopBtn.IsAvailable && playPauseStopBtn.IsEnabled)
+                {
+                    var playPauseName = playPauseStopBtn.Properties.Name.ValueOrDefault;
+                    info.IsPlaying = (playPauseName == "Pause" || playPauseName == "Stop");
+                    info.PlayPauseStopButtonState = playPauseName switch
+                    {
+                        "Play" => PlayPauseStopButtonState.Play,
+                        "Pause" => PlayPauseStopButtonState.Pause,
+                        "Stop" => PlayPauseStopButtonState.Stop,
+                        _ => PlayPauseStopButtonState.Unknown,
+                    };
+                }
+                else
+                {
+                    info.IsPlaying = false;
+                    info.PlayPauseStopButtonState = PlayPauseStopButtonState.Unknown;
+                }
+
+                info.SkipForwardEnabled = skipFwdBtn != null && skipFwdBtn.IsAvailable && skipFwdBtn.IsEnabled;
+
+                info.RepeatMode = GetRepeatButtonState(repeatBtn);
+
+                // Track Duration info
+                if (progressSlider != null)
+                {
+                    info.SeekEnabled = progressSlider.IsAvailable && progressSlider.IsEnabled;
+
+                    // Grab duration from slider (in seconds)
+                    if (info.TrackData != null)
+                        info.TrackData.Duration = (int)progressSlider.Maximum;
+                    info.TrackProgress = (int)progressSlider.Value;
+                }
+                else
+                {
+                    info.SeekEnabled = false;
+                }
+
+                if (isLive)
+                {
+                    info.IsRadio = true;
+                }
+
+                info.VolumeState = _currentVolume;
+                return info;
+            }
+            catch (InvalidComObjectException)
+            {
+                ResetAutomation();
+                return null;
+            }
+            catch (COMException comEx) when (comEx.HResult == COR_E_TIMEOUT)
+            {
+                ClearTransportBarCache();
+                _flaUiBackoffUntil = DateTime.UtcNow.AddSeconds(5);
+                return null;
+            }
+            catch (Exception)
+            {
+                // may occur if window is no longer available or not responsive
+                ClearTransportBarCache();
+                return null;
+            }
+            finally
+            {
+                Monitor.Exit(_flaUiLock);
+            }
         }
 
         /*
@@ -297,12 +676,12 @@ namespace iTunes.SMTC.AppleMusic
                             ResetArtworkToken();
                             var token = artworkCts.Token;
 
-                            try
-                            {
-                                var artworkTask = new TaskCompletionSource<bool>();
-                                _currentArtworkSaveOperation = artworkTask.Task;
+                            var artworkTask = new TaskCompletionSource<bool>(TaskCreationOptions.RunContinuationsAsynchronously);
+                            _currentArtworkSaveOperation = artworkTask.Task;
 
-                                ArtworkDispatcher.TryEnqueue(async () =>
+                            var enqueued = ArtworkDispatcher.TryEnqueue(async () =>
+                            {
+                                try
                                 {
                                     if (token.IsCancellationRequested) return;
 
@@ -317,71 +696,95 @@ namespace iTunes.SMTC.AppleMusic
                                     {
                                         ArtworkChanged?.Invoke(this, new ArtworkModel { Artwork = await updater.Thumbnail.ToBytes() });
                                     }
-
-                                    artworkTask.SetResult(true);
-                                });
-                            }
-                            catch
-                            {
-                                var artworkTask = new TaskCompletionSource<bool>();
-                                _currentArtworkSaveOperation = artworkTask.Task;
-
-                                ArtworkDispatcher.TryEnqueue(async () =>
+                                }
+                                catch (Exception ex)
                                 {
-                                    if (token.IsCancellationRequested) return;
+                                    Logger.Error(TAG, ex, "Error updating artwork from buffer");
+                                    try { await SaveArtwork(null); } catch { }
+                                }
+                                finally
+                                {
+                                    artworkTask.TrySetResult(true);
+                                }
+                            });
 
-                                    await SaveArtwork(null);
-                                    artworkTask.SetResult(true);
-                                });
-                            }
+                            if (!enqueued) artworkTask.TrySetResult(true);
                         }
                         else if (UseMediaSession && MediaPlaybackSource != null)
                         {
                             ResetArtworkToken();
                             var token = artworkCts.Token;
 
-                            var artworkTask = new TaskCompletionSource<bool>();
+                            var artworkTask = new TaskCompletionSource<bool>(TaskCreationOptions.RunContinuationsAsynchronously);
                             _currentArtworkSaveOperation = artworkTask.Task;
 
-                            ArtworkDispatcher.TryEnqueue(async () =>
+                            var source = MediaPlaybackSource;
+                            var enqueued = ArtworkDispatcher.TryEnqueue(async () =>
                             {
-                                if (token.IsCancellationRequested) return;
-
-                                var stream = MediaPlaybackSource.GetThumbnailStream();
-                                var file = await SaveArtwork(stream);
-                                updater.Thumbnail = RandomAccessStreamReference.CreateFromStream(await stream.CopyToRandomAccessStream());
-                                updater.Update();
-
-                                if (info.TrackData != null)
+                                try
                                 {
-                                    info.TrackData.Artwork = await updater.Thumbnail.ToBytes();
+                                    if (token.IsCancellationRequested) return;
+
+                                    using var stream = source?.GetThumbnailStream();
+                                    var file = await SaveArtwork(stream);
+
+                                    if (stream != null)
+                                    {
+                                        updater.Thumbnail = RandomAccessStreamReference.CreateFromStream(await stream.CopyToRandomAccessStream());
+                                        updater.Update();
+
+                                        if (info.TrackData != null)
+                                        {
+                                            info.TrackData.Artwork = await updater.Thumbnail.ToBytes();
+                                        }
+
+                                        if (token.IsCancellationRequested) return;
+
+                                        if (ArtworkChanged?.HasListeners() == true)
+                                        {
+                                            ArtworkChanged?.Invoke(this, new ArtworkModel { Artwork = info?.TrackData?.Artwork ?? await updater.Thumbnail.ToBytes() });
+                                        }
+                                    }
                                 }
-
-                                if (token.IsCancellationRequested) return;
-
-                                if (ArtworkChanged?.HasListeners() == true)
+                                catch (Exception ex)
                                 {
-                                    ArtworkChanged?.Invoke(this, new ArtworkModel { Artwork = info?.TrackData?.Artwork ?? await updater.Thumbnail.ToBytes() });
+                                    Logger.Error(TAG, ex, "Error updating artwork from media session");
                                 }
-
-                                artworkTask.SetResult(true);
+                                finally
+                                {
+                                    artworkTask.TrySetResult(true);
+                                }
                             });
+
+                            if (!enqueued) artworkTask.TrySetResult(true);
                         }
                         else
                         {
                             ResetArtworkToken();
                             var token = artworkCts.Token;
 
-                            var artworkTask = new TaskCompletionSource<bool>();
+                            var artworkTask = new TaskCompletionSource<bool>(TaskCreationOptions.RunContinuationsAsynchronously);
                             _currentArtworkSaveOperation = artworkTask.Task;
 
-                            ArtworkDispatcher.TryEnqueue(async () =>
+                            var enqueued = ArtworkDispatcher.TryEnqueue(async () =>
                             {
-                                if (token.IsCancellationRequested) return;
+                                try
+                                {
+                                    if (token.IsCancellationRequested) return;
 
-                                await SaveArtwork(null);
-                                artworkTask.SetResult(true);
+                                    await SaveArtwork(null);
+                                }
+                                catch (Exception ex)
+                                {
+                                    Logger.Error(TAG, ex, "Error clearing artwork");
+                                }
+                                finally
+                                {
+                                    artworkTask.TrySetResult(true);
+                                }
                             });
+
+                            if (!enqueued) artworkTask.TrySetResult(true);
                         }
                     }
                     else
@@ -395,18 +798,34 @@ namespace iTunes.SMTC.AppleMusic
                             ResetArtworkToken();
                             var token = artworkCts.Token;
 
-                            var artworkTask = new TaskCompletionSource<bool>();
+                            var artworkTask = new TaskCompletionSource<bool>(TaskCreationOptions.RunContinuationsAsynchronously);
                             _currentArtworkSaveOperation = artworkTask.Task;
 
-                            ArtworkDispatcher.TryEnqueue(async () =>
+                            var enqueued = ArtworkDispatcher.TryEnqueue(async () =>
                             {
-                                if (token.IsCancellationRequested) return;
+                                try
+                                {
+                                    if (token.IsCancellationRequested) return;
 
-                                var file = await SaveArtwork(null);
+                                    var file = await SaveArtwork(null);
 
-                                updater.Thumbnail = RandomAccessStreamReference.CreateFromFile(file);
-                                artworkTask.SetResult(true);
+                                    if (file != null)
+                                    {
+                                        updater.Thumbnail = RandomAccessStreamReference.CreateFromFile(file);
+                                        updater.Update();
+                                    }
+                                }
+                                catch (Exception ex)
+                                {
+                                    Logger.Error(TAG, ex, "Error removing artwork");
+                                }
+                                finally
+                                {
+                                    artworkTask.TrySetResult(true);
+                                }
                             });
+
+                            if (!enqueued) artworkTask.TrySetResult(true);
                         }
 
                         _metadataEmpty = true;
@@ -546,54 +965,88 @@ namespace iTunes.SMTC.AppleMusic
 
         private void SendAMPlayerCommand(AppleMusicControlButtons button)
         {
-            // Poll for Apple Music window
-            var app = AMWindow.GetWindow();
-            var window = app.Window;
-
-            if (window != null)
+            if (!Monitor.TryEnter(_flaUiLock, 1500))
             {
-                // Main Window Content
-                var content = window.FindFirstChild(cf => cf.ByClassName("Microsoft.UI.Content.DesktopChildSiteBridge"));
+                return;
+            }
 
-                switch (button)
+            try
+            {
+                var automation = GetOrCreateAutomation();
+
+                // Poll for Apple Music window
+                var app = AMWindow.GetWindow(automation);
+                var window = app.Window;
+
+                if (window != null)
                 {
-                    case AppleMusicControlButtons.Shuffle:
-                        var shuffleBtn = window.FindFirstChild(cf => cf.ByClassName("Microsoft.UI.Content.DesktopChildSiteBridge"))
-                            ?.FindFirstDescendant(cf => cf.ByAutomationId("ShuffleButton"))
-                            ?.AsToggleButton();
-                        shuffleBtn?.Toggle();
+                    var windowName = window.Properties.Name.ValueOrDefault;
+                    var isMiniPlayer = IsMiniPlayer(windowName);
+                    var searchRoot = GetCachedOrDiscoverTransportBar(
+                        automation,
+                        app.WindowHandle,
+                        window,
+                        windowName,
+                        isMiniPlayer,
+                        out _) ?? window.FindFirstChild(cf => cf.ByClassName("Microsoft.UI.Content.DesktopChildSiteBridge"));
 
-                        // Update button state
-                        _systemMediaTransportControls.ShuffleEnabled = shuffleBtn != null && shuffleBtn.IsAvailable && shuffleBtn.IsEnabled && shuffleBtn.ToggleState == FlaUI.Core.Definitions.ToggleState.On;
-                        break;
-                    case AppleMusicControlButtons.SkipBack:
-                        window.FindFirstChild(cf => cf.ByClassName("Microsoft.UI.Content.DesktopChildSiteBridge"))
-                            ?.FindFirstDescendant(cf => cf.ByAutomationId("TransportControl_SkipBack"))
-                            ?.AsButton()
-                            ?.Click();
-                        break;
-                    case AppleMusicControlButtons.PlayPauseStop:
-                        window.FindFirstChild(cf => cf.ByClassName("Microsoft.UI.Content.DesktopChildSiteBridge"))
-                            ?.FindFirstDescendant(cf => cf.ByAutomationId("TransportControl_PlayPauseStop"))
-                            ?.AsButton()
-                            ?.Click();
-                        break;
-                    case AppleMusicControlButtons.SkipForward:
-                        window.FindFirstChild(cf => cf.ByClassName("Microsoft.UI.Content.DesktopChildSiteBridge"))
-                            ?.FindFirstDescendant(cf => cf.ByAutomationId("TransportControl_SkipForward"))
-                            ?.AsButton()
-                            ?.Click();
-                        break;
-                    case AppleMusicControlButtons.Repeat:
-                        var repeatBtn = window.FindFirstChild(cf => cf.ByClassName("Microsoft.UI.Content.DesktopChildSiteBridge"))
-                            ?.FindFirstDescendant(cf => cf.ByAutomationId("RepeatButton"))
-                            ?.AsButton();
-                        ToggleRepeatButton(repeatBtn);
+                    if (searchRoot == null)
+                    {
+                        return;
+                    }
 
-                        // Update button state
-                        _systemMediaTransportControls.AutoRepeatMode = GetRepeatButtonState(repeatBtn);
-                        break;
+                    switch (button)
+                    {
+                        case AppleMusicControlButtons.Shuffle:
+                            var shuffleBtn = searchRoot
+                                .FindFirstDescendant(cf => cf.ByAutomationId("ShuffleButton"))
+                                ?.AsToggleButton();
+                            shuffleBtn?.Toggle();
+
+                            // Update button state
+                            _systemMediaTransportControls.ShuffleEnabled = shuffleBtn != null && shuffleBtn.IsAvailable && shuffleBtn.IsEnabled && shuffleBtn.ToggleState == FlaUI.Core.Definitions.ToggleState.On;
+                            break;
+                        case AppleMusicControlButtons.SkipBack:
+                            searchRoot
+                                .FindFirstDescendant(cf => cf.ByAutomationId("TransportControl_SkipBack"))
+                                ?.AsButton()
+                                ?.Click();
+                            break;
+                        case AppleMusicControlButtons.PlayPauseStop:
+                            searchRoot
+                                .FindFirstDescendant(cf => cf.ByAutomationId("TransportControl_PlayPauseStop"))
+                                ?.AsButton()
+                                ?.Click();
+                            break;
+                        case AppleMusicControlButtons.SkipForward:
+                            searchRoot
+                                .FindFirstDescendant(cf => cf.ByAutomationId("TransportControl_SkipForward"))
+                                ?.AsButton()
+                                ?.Click();
+                            break;
+                        case AppleMusicControlButtons.Repeat:
+                            var repeatBtn = searchRoot
+                                .FindFirstDescendant(cf => cf.ByAutomationId("RepeatButton"))
+                                ?.AsButton();
+                            ToggleRepeatButton(repeatBtn);
+
+                            // Update button state
+                            _systemMediaTransportControls.AutoRepeatMode = GetRepeatButtonState(repeatBtn);
+                            break;
+                    }
                 }
+            }
+            catch (InvalidComObjectException)
+            {
+                ResetAutomation();
+            }
+            catch (Exception ex)
+            {
+                Logger.Error(TAG, ex, "Error sending Apple Music player command");
+            }
+            finally
+            {
+                Monitor.Exit(_flaUiLock);
             }
         }
 
@@ -604,27 +1057,57 @@ namespace iTunes.SMTC.AppleMusic
 
         internal void UpdateAMPlayerPlaybackPosition(double timeInSeconds)
         {
-            // Poll for Apple Music window
-            var app = AMWindow.GetWindow();
-            var window = app.Window;
-
-            if (window != null)
+            if (!Monitor.TryEnter(_flaUiLock, 1500))
             {
-                // Main Window Content
-                var content = window.FindFirstChild(cf => cf.ByClassName("Microsoft.UI.Content.DesktopChildSiteBridge"));
-                // Progress slider
-                var progressSlider = content?.FindFirstDescendant(cf => cf.ByAutomationId("LCDScrubber").Or(new BoolCondition(IsMiniPlayer(window)).And(cf.ByAutomationId("Scrubber"))))?.AsSlider();
+                return;
+            }
 
-                if (progressSlider != null)
+            try
+            {
+                var automation = GetOrCreateAutomation();
+
+                // Poll for Apple Music window
+                var app = AMWindow.GetWindow(automation);
+                var window = app.Window;
+
+                if (window != null)
                 {
-                    // Set slider value (time in seconds)
-                    progressSlider.Value = timeInSeconds;
+                    var windowName = window.Properties.Name.ValueOrDefault;
+                    var isMiniPlayer = IsMiniPlayer(windowName);
+                    var searchRoot = GetCachedOrDiscoverTransportBar(
+                        automation,
+                        app.WindowHandle,
+                        window,
+                        windowName,
+                        isMiniPlayer,
+                        out _) ?? window.FindFirstChild(cf => cf.ByClassName("Microsoft.UI.Content.DesktopChildSiteBridge"));
 
-                    if (PlaybackPositionChanged?.HasListeners() == true)
+                    // Progress slider
+                    var progressSlider = searchRoot?.FindFirstDescendant(cf => cf.ByAutomationId("LCDScrubber").Or(new BoolCondition(isMiniPlayer).And(cf.ByAutomationId("Scrubber"))))?.AsSlider();
+
+                    if (progressSlider != null)
                     {
-                        PlaybackPositionChanged?.Invoke(this, new TrackModel() { Progress = (int)timeInSeconds });
+                        // Set slider value (time in seconds)
+                        progressSlider.Value = timeInSeconds;
+
+                        if (PlaybackPositionChanged?.HasListeners() == true)
+                        {
+                            PlaybackPositionChanged?.Invoke(this, new TrackModel() { Progress = (int)timeInSeconds });
+                        }
                     }
                 }
+            }
+            catch (InvalidComObjectException)
+            {
+                ResetAutomation();
+            }
+            catch (Exception ex)
+            {
+                Logger.Error(TAG, ex, "Error updating Apple Music playback position");
+            }
+            finally
+            {
+                Monitor.Exit(_flaUiLock);
             }
         }
 
@@ -660,7 +1143,7 @@ namespace iTunes.SMTC.AppleMusic
                 }
                 else
                 {
-                    return repeatBtn.Name switch
+                    return repeatBtn.Properties.Name.ValueOrDefault switch
                     {
                         "Do Not Repeat" => MediaPlaybackAutoRepeatMode.None,
                         "Repeat One" => MediaPlaybackAutoRepeatMode.Track,
@@ -675,7 +1158,12 @@ namespace iTunes.SMTC.AppleMusic
 
         private static bool IsMiniPlayer(Window window)
         {
-            return window?.Name == "MiniPlayer" || window?.Name == "Mini Player";
+            return IsMiniPlayer(window?.Properties.Name.ValueOrDefault);
+        }
+
+        private static bool IsMiniPlayer(string windowName)
+        {
+            return windowName == "MiniPlayer" || windowName == "Mini Player";
         }
 
 #if DEBUG || UNPACKAGEDDEBUG

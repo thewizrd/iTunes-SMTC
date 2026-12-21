@@ -23,6 +23,8 @@ namespace iTunes.SMTC.AppleMusic
         private readonly DispatcherQueue ArtworkDispatcher;
 
         private Timer _statusTimer;
+        private volatile bool _isControllerStopped = true;
+        private int _isUpdatingStatus = 0;
 
         public override string Key => "AMPreview";
         public override bool IsEnabled => Settings.EnableAppleMusicController;
@@ -51,10 +53,12 @@ namespace iTunes.SMTC.AppleMusic
 
         public override void Destroy()
         {
+            _isControllerStopped = true;
+            _statusTimer?.Stop();
             StopRemoteServer();
             StopNPSMService();
             StopNAudioService();
-            _statusTimer?.Stop();
+            StopFlaUI();
 
             _isPlaying = false;
             _metadataEmpty = true;
@@ -78,19 +82,26 @@ namespace iTunes.SMTC.AppleMusic
 
         private void InitializeAMController()
         {
+            _isControllerStopped = false;
+            _statusTimer?.Dispose();
             _statusTimer = new Timer()
             {
-                AutoReset = true,
+                AutoReset = false,
                 Interval = 1000
             };
             _statusTimer.Elapsed += (s, e) =>
             {
+                if (_isControllerStopped || Interlocked.CompareExchange(ref _isUpdatingStatus, 1, 0) != 0)
+                {
+                    return;
+                }
+
                 try
                 {
                     // Check if Apple Music is currently running
                     if (IsAppleMusicRunning())
                     {
-                        var playerInfo = GetAMPlayerInfo();
+                        var playerInfo = GetAMPlayerInfo(skipIfBusy: true);
 
                         if (playerInfo != null)
                         {
@@ -127,12 +138,25 @@ namespace iTunes.SMTC.AppleMusic
                 {
                     Logger.Error(TAG, ex, "Error updating status");
                 }
+                finally
+                {
+                    Interlocked.Exchange(ref _isUpdatingStatus, 0);
+
+                    if (!_isControllerStopped)
+                    {
+                        try
+                        {
+                            _statusTimer?.Start();
+                        }
+                        catch { }
+                    }
+                }
             };
 
             StartNPSMService();
             StartNAudioService();
 
-            if (!_statusTimer.Enabled)
+            if (!_isControllerStopped && !_statusTimer.Enabled)
             {
                 _statusTimer.Start();
             }
@@ -141,20 +165,39 @@ namespace iTunes.SMTC.AppleMusic
         private static bool IsAppleMusicRunning()
         {
             Process[] processes = Process.GetProcessesByName("AppleMusic");
-
-            return processes.Length > 0;
+            try
+            {
+                return processes.Length > 0;
+            }
+            finally
+            {
+                foreach (var p in processes)
+                {
+                    p.Dispose();
+                }
+            }
         }
 
         private void ResetToastToken()
         {
-            toastCts?.Cancel();
-            toastCts = new CancellationTokenSource();
+            var old = Interlocked.Exchange(ref toastCts, new CancellationTokenSource());
+            try
+            {
+                old?.Cancel();
+                old?.Dispose();
+            }
+            catch { }
         }
 
         private void ResetArtworkToken()
         {
-            artworkCts?.Cancel();
-            artworkCts = new CancellationTokenSource();
+            var old = Interlocked.Exchange(ref artworkCts, new CancellationTokenSource());
+            try
+            {
+                old?.Cancel();
+                old?.Dispose();
+            }
+            catch { }
         }
 
         public override void OnSystemControlsAutoRepeatModeChangeRequested(SystemMediaTransportControls sender, AutoRepeatModeChangeRequestedEventArgs args)
@@ -194,62 +237,69 @@ namespace iTunes.SMTC.AppleMusic
 
         internal void SendMediaCommand(AppleMusicControlButtons command)
         {
-            switch (command)
+            try
             {
-                case AppleMusicControlButtons.SkipBack:
-                    if (MediaPlaybackSource != null && _npsmInfo?.IsPreviousEnabled == true)
-                    {
-                        MediaPlaybackSource?.SendMediaPlaybackCommand(NPSMLib.MediaPlaybackCommands.Previous);
-                    }
-                    else
-                    {
+                switch (command)
+                {
+                    case AppleMusicControlButtons.SkipBack:
+                        if (MediaPlaybackSource != null && _npsmInfo?.IsPreviousEnabled == true)
+                        {
+                            MediaPlaybackSource?.SendMediaPlaybackCommand(NPSMLib.MediaPlaybackCommands.Previous);
+                        }
+                        else
+                        {
+                            SendAMPlayerCommand(command);
+
+                            if (PlayerStateChanged?.HasListeners() == true)
+                            {
+                                PlayerStateChanged?.Invoke(this, GetAMPlayerInfo()?.ToPlayerStateModel() ?? _npsmInfo?.ToPlayerStateModel());
+                            }
+                        }
+                        break;
+                    case AppleMusicControlButtons.PlayPauseStop:
+                        if (MediaPlaybackSource != null && _npsmInfo?.IsPlayEnabled == true)
+                        {
+                            MediaPlaybackSource?.SendMediaPlaybackCommand(NPSMLib.MediaPlaybackCommands.Play);
+                        }
+                        else if (MediaPlaybackSource != null && _npsmInfo?.IsPauseEnabled == true)
+                        {
+                            MediaPlaybackSource?.SendMediaPlaybackCommand(NPSMLib.MediaPlaybackCommands.Pause);
+                        }
+                        else if (MediaPlaybackSource != null && _npsmInfo?.IsStopEnabled == true)
+                        {
+                            MediaPlaybackSource?.SendMediaPlaybackCommand(NPSMLib.MediaPlaybackCommands.Stop);
+                        }
+                        else
+                        {
+                            SendAMPlayerCommand(command);
+                        }
+                        break;
+                    case AppleMusicControlButtons.SkipForward:
+                        if (MediaPlaybackSource != null && _npsmInfo?.IsNextEnabled == true)
+                        {
+                            MediaPlaybackSource?.SendMediaPlaybackCommand(NPSMLib.MediaPlaybackCommands.Next);
+                        }
+                        else
+                        {
+                            SendAMPlayerCommand(command);
+                        }
+                        break;
+                    // Apple Music Preview doesn't support changing repeat or shuffle mode as of now
+                    // Fallback to FlaUI
+                    case AppleMusicControlButtons.Shuffle:
+                    case AppleMusicControlButtons.Repeat:
                         SendAMPlayerCommand(command);
 
                         if (PlayerStateChanged?.HasListeners() == true)
                         {
                             PlayerStateChanged?.Invoke(this, GetAMPlayerInfo()?.ToPlayerStateModel() ?? _npsmInfo?.ToPlayerStateModel());
                         }
-                    }
-                    break;
-                case AppleMusicControlButtons.PlayPauseStop:
-                    if (MediaPlaybackSource != null && _npsmInfo?.IsPlayEnabled == true)
-                    {
-                        MediaPlaybackSource?.SendMediaPlaybackCommand(NPSMLib.MediaPlaybackCommands.Play);
-                    }
-                    else if (MediaPlaybackSource != null && _npsmInfo?.IsPauseEnabled == true)
-                    {
-                        MediaPlaybackSource?.SendMediaPlaybackCommand(NPSMLib.MediaPlaybackCommands.Pause);
-                    }
-                    else if (MediaPlaybackSource != null && _npsmInfo?.IsStopEnabled == true)
-                    {
-                        MediaPlaybackSource?.SendMediaPlaybackCommand(NPSMLib.MediaPlaybackCommands.Stop);
-                    }
-                    else
-                    {
-                        SendAMPlayerCommand(command);
-                    }
-                    break;
-                case AppleMusicControlButtons.SkipForward:
-                    if (MediaPlaybackSource != null && _npsmInfo?.IsNextEnabled == true)
-                    {
-                        MediaPlaybackSource?.SendMediaPlaybackCommand(NPSMLib.MediaPlaybackCommands.Next);
-                    }
-                    else
-                    {
-                        SendAMPlayerCommand(command);
-                    }
-                    break;
-                // Apple Music Preview doesn't support changing repeat or shuffle mode as of now
-                // Fallback to FlaUI
-                case AppleMusicControlButtons.Shuffle:
-                case AppleMusicControlButtons.Repeat:
-                    SendAMPlayerCommand(command);
-
-                    if (PlayerStateChanged?.HasListeners() == true)
-                    {
-                        PlayerStateChanged?.Invoke(this, GetAMPlayerInfo()?.ToPlayerStateModel() ?? _npsmInfo?.ToPlayerStateModel());
-                    }
-                    break;
+                        break;
+                }
+            }
+            catch (Exception ex)
+            {
+                Logger.Error(TAG, ex, "Error sending media command");
             }
         }
 
@@ -372,13 +422,20 @@ namespace iTunes.SMTC.AppleMusic
                 }
             }
 
-            var file = await StorageFile.GetFileFromPathAsync(_artworkUri.LocalPath);
-
+            IStorageFile file = null;
             try
             {
+                file = await StorageFile.GetFileFromPathAsync(_artworkUri.LocalPath);
+
                 if (artworkStream != null && artworkStream.Length > 0)
                 {
-                    var fs = await file.OpenAsync(FileAccessMode.ReadWrite);
+                    if (artworkStream.CanSeek)
+                    {
+                        artworkStream.Seek(0, SeekOrigin.Begin);
+                    }
+
+                    using var fs = await file.OpenAsync(FileAccessMode.ReadWrite);
+                    fs.Size = 0;
                     using var fsWrite = fs.AsStreamForWrite();
                     await artworkStream.CopyToAsync(fsWrite);
                     await fsWrite.FlushAsync();
@@ -391,17 +448,16 @@ namespace iTunes.SMTC.AppleMusic
             }
             catch (Exception ex)
             {
-                Logger.Error(TAG, ex, "Error creating saving file");
+                Logger.Error(TAG, ex, "Error saving artwork file");
             }
 
             return file;
         }
 
-        private async Task ShowToastNotification(TrackMetadata track)
+        private Task ShowToastNotification(TrackMetadata track)
         {
             if (track != null)
             {
-
                 ResetToastToken();
                 var token = toastCts.Token;
 
@@ -409,35 +465,42 @@ namespace iTunes.SMTC.AppleMusic
                 {
                     try
                     {
-                        await Task.Delay(100, token);
-
-                        // Wait for any pending artwork save operation to complete
-                        if (_currentArtworkSaveOperation != null)
+                        try
                         {
-                            await _currentArtworkSaveOperation.WaitAsync(token);
+                            await Task.Delay(100, token);
+
+                            // Wait for any pending artwork save operation to complete
+                            if (_currentArtworkSaveOperation != null)
+                            {
+                                await _currentArtworkSaveOperation.WaitAsync(token);
+                            }
                         }
-                    }
-                    catch { }
+                        catch { }
 
-                    if (token.IsCancellationRequested) return;
+                        if (token.IsCancellationRequested) return;
 
-                    var notifTag = GetNotificationTag();
+                        var notifTag = GetNotificationTag();
 
-                    try
-                    {
-                        ToastNotificationManagerCompat.History.Remove(notifTag);
-                    }
-                    catch { }
+                        try
+                        {
+                            ToastNotificationManagerCompat.History.Remove(notifTag);
+                        }
+                        catch { }
 
-                    if (token.IsCancellationRequested) return;
+                        if (token.IsCancellationRequested) return;
 
-                    new ToastContentBuilder()
-                        .AddText(track.Name, AdaptiveTextStyle.Base, hintMaxLines: 1)
-                        .AddText(track.Artist, AdaptiveTextStyle.Body, hintMaxLines: 1)
-                        .AddText(track.Album, AdaptiveTextStyle.Body, hintMaxLines: 1)
-                        .AddAppLogoOverride(_artworkUri)
-                        .AddAudio(null, silent: true) // Disable sound
-                        .Show(async (t) =>
+                        var builder = new ToastContentBuilder()
+                            .AddText(track.Name, AdaptiveTextStyle.Base, hintMaxLines: 1)
+                            .AddText(track.Artist, AdaptiveTextStyle.Body, hintMaxLines: 1)
+                            .AddText(track.Album, AdaptiveTextStyle.Body, hintMaxLines: 1)
+                            .AddAudio(null, silent: true); // Disable sound
+
+                        if (_artworkUri != null)
+                        {
+                            builder.AddAppLogoOverride(_artworkUri);
+                        }
+
+                        builder.Show(async (t) =>
                         {
                             t.ExpirationTime = DateTimeOffset.Now.AddSeconds(5);
                             t.Tag = notifTag;
@@ -450,8 +513,15 @@ namespace iTunes.SMTC.AppleMusic
                             }
                             catch { }
                         });
+                    }
+                    catch (Exception ex)
+                    {
+                        Logger.Error(TAG, ex, "Error showing toast notification");
+                    }
                 });
             }
+
+            return Task.CompletedTask;
         }
 
         protected override void Dispose(bool disposing)

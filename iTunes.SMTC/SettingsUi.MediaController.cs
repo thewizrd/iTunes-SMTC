@@ -35,7 +35,10 @@ namespace iTunes.SMTC
                     .Where(it => Equals(it.Tag, e.Key))
                     .ForEach(it => it.Visible = true);
 
-                AMRemoteMenuItem.Text = $"AM Remote – {serviceUri.Host}:{serviceUri.Port:0000}";
+                if (serviceUri != null)
+                {
+                    AMRemoteMenuItem.Text = $"AM Remote – {serviceUri.Host}:{serviceUri.Port:0000}";
+                }
             }
         }
 

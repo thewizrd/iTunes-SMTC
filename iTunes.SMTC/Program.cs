@@ -46,7 +46,27 @@ namespace iTunes.SMTC
                 using (SentrySdk.Init(sentryOptions))
                 {
                     Logger.Init();
+
+                    AppDomain.CurrentDomain.UnhandledException += (s, e) =>
+                    {
+                        if (e.ExceptionObject is Exception ex)
+                        {
+                            Logger.Fatal(nameof(Program), ex, "Unhandled application exception (IsTerminating={0})", e.IsTerminating);
+                        }
+                        if (e.IsTerminating)
+                        {
+                            Logger.Shutdown();
+                        }
+                    };
+
+                    TaskScheduler.UnobservedTaskException += (s, e) =>
+                    {
+                        Logger.Error(nameof(Program), e.Exception, "Unobserved task exception");
+                        e.SetObserved();
+                    };
+
                     Application.Run(new SettingsUi());
+                    Logger.Shutdown();
                 }
             }
         }

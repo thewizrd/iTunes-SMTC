@@ -40,66 +40,91 @@ namespace iTunes.SMTC.AppleMusic
 
         private void NPSManager_SessionsChanged(object sender, NowPlayingSessionManagerEventArgs args)
         {
-            if (args.NotificationType == NowPlayingSessionManagerNotificationType.SessionCreated)
+            try
             {
-                // No sessions available; reload else ignore
-                if (MediaSession == null)
+                if (args.NotificationType == NowPlayingSessionManagerNotificationType.SessionCreated)
                 {
-                    ReloadSessions(sender as NowPlayingSessionManager ?? NPSManager);
+                    // No sessions available; reload else ignore
+                    if (MediaSession == null)
+                    {
+                        ReloadSessions(sender as NowPlayingSessionManager ?? NPSManager);
+                    }
+                }
+                else if (args.NotificationType == NowPlayingSessionManagerNotificationType.CurrentSessionChanged)
+                {
+                    // ignore
+                }
+                else if (args.NotificationType == NowPlayingSessionManagerNotificationType.SessionDisconnected)
+                {
+                    if (MediaSession != null && Equals(MediaSession.GetSessionInfo(), args.NowPlayingSessionInfo))
+                    {
+                        ReloadSessions(sender as NowPlayingSessionManager ?? NPSManager);
+                    }
                 }
             }
-            else if (args.NotificationType == NowPlayingSessionManagerNotificationType.CurrentSessionChanged)
+            catch (Exception ex)
             {
-                // ignore
-            }
-            else if (args.NotificationType == NowPlayingSessionManagerNotificationType.SessionDisconnected)
-            {
-                if (MediaSession != null && Equals(MediaSession.GetSessionInfo(), args.NowPlayingSessionInfo))
-                {
-                    ReloadSessions(sender as NowPlayingSessionManager ?? NPSManager);
-                }
+                Logger.Error(TAG, ex, "Error handling NPSM session list change");
             }
         }
 
         private void ReloadSessions(NowPlayingSessionManager sessionManager)
         {
-            // If a session is available disable FlaUI fallback
-            UnloadSession();
-            MediaSession = sessionManager?.GetSessions()?.FirstOrDefault(s => s.SourceAppId?.Contains("AppleMusic") == true);
-
-            if (_statusTimer != null)
+            try
             {
-                _statusTimer.Stop();
-                _statusTimer.Interval = MediaSession != null ? 5000 : 1000;
-                _statusTimer.Start();
-            }
+                // If a session is available disable FlaUI fallback
+                UnloadSession();
+                MediaSession = sessionManager?.GetSessions()?.FirstOrDefault(s => s.SourceAppId?.Contains("AppleMusic") == true);
 
-            LoadSession();
+                if (_statusTimer != null && !_isControllerStopped)
+                {
+                    _statusTimer.Stop();
+                    _statusTimer.Interval = MediaSession != null ? 5000 : 1000;
+                    _statusTimer.Start();
+                }
+
+                LoadSession();
+            }
+            catch (Exception ex)
+            {
+                Logger.Error(TAG, ex, "Error reloading NPSM sessions");
+                UnloadSession();
+            }
         }
 
         private void LoadSession()
         {
             if (MediaSession != null)
             {
-                MediaPlaybackSource = MediaSession.ActivateMediaPlaybackDataSource();
-                MediaPlaybackSource.MediaPlaybackDataChanged += MediaPlaybackSource_MediaPlaybackDataChanged;
-
-                _npsmInfo = new NPSMInfo();
-
-                UpdatePlayer(MediaPlaybackSource);
-
-                if (TrackChanged?.HasListeners() == true)
+                try
                 {
-                    if (UseMediaSession && _npsmInfo != null)
+                    MediaPlaybackSource = MediaSession.ActivateMediaPlaybackDataSource();
+                    MediaPlaybackSource.MediaPlaybackDataChanged += MediaPlaybackSource_MediaPlaybackDataChanged;
+
+                    _npsmInfo = new NPSMInfo();
+
+                    UpdatePlayer(MediaPlaybackSource);
+
+                    if (TrackChanged?.HasListeners() == true)
                     {
-                        TrackChanged?.Invoke(this, _npsmInfo.ToPlayerStateModel(true));
+                        if (UseMediaSession && _npsmInfo != null)
+                        {
+                            TrackChanged?.Invoke(this, _npsmInfo.ToPlayerStateModel(true));
+                        }
                     }
+                }
+                catch (Exception ex)
+                {
+                    Logger.Error(TAG, ex, "Error loading NPSM session");
+                    UnloadSession();
                 }
             }
         }
 
         private void StopNPSMService()
         {
+            UnloadSession();
+
             // Unregister events
             if (NPSManager != null)
             {
@@ -114,8 +139,6 @@ namespace iTunes.SMTC.AppleMusic
             }
 
             NPSManager = null;
-            MediaSession = null;
-            _npsmInfo = null;
         }
 
         private void UnloadSession()
@@ -147,7 +170,6 @@ namespace iTunes.SMTC.AppleMusic
         private void UpdateMediaProperties(MediaPlaybackDataSource source)
         {
             var mediaObjectInfo = source.GetMediaObjectInfo();
-            var thumbnailStream = source.GetThumbnailStream();
 
             if (_npsmInfo != null)
             {
@@ -185,47 +207,60 @@ namespace iTunes.SMTC.AppleMusic
                 updater.MusicProperties.Artist = _npsmInfo?.TrackData?.Artist;
                 updater.MusicProperties.AlbumTitle = _npsmInfo?.TrackData?.Album;
 
+                var thumbnailStream = source.GetThumbnailStream();
                 if (thumbnailStream != null)
                 {
                     ResetArtworkToken();
                     var token = artworkCts.Token;
 
-                    var artworkTask = new TaskCompletionSource<bool>();
+                    var artworkTask = new TaskCompletionSource<bool>(TaskCreationOptions.RunContinuationsAsynchronously);
                     _currentArtworkSaveOperation = artworkTask.Task;
 
-                    ArtworkDispatcher.TryEnqueue(async () =>
+                    var npsmInfoSnapshot = _npsmInfo;
+                    var enqueued = ArtworkDispatcher.TryEnqueue(async () =>
                     {
-                        if (token.IsCancellationRequested) return;
-
-                        var file = await SaveArtwork(thumbnailStream);
-
-                        try
+                        using (thumbnailStream)
                         {
-                            if (token.IsCancellationRequested) return;
-
-                            updater.Thumbnail = RandomAccessStreamReference.CreateFromStream(await thumbnailStream.CopyToRandomAccessStream());
-
-                            if (_npsmInfo.TrackData != null)
+                            try
                             {
-                                _npsmInfo.TrackData.Artwork = await updater.Thumbnail.ToBytes();
+                                if (token.IsCancellationRequested) return;
+
+                                var file = await SaveArtwork(thumbnailStream);
+
+                                if (token.IsCancellationRequested) return;
+
+                                updater.Thumbnail = RandomAccessStreamReference.CreateFromStream(await thumbnailStream.CopyToRandomAccessStream());
+
+                                if (npsmInfoSnapshot?.TrackData != null)
+                                {
+                                    npsmInfoSnapshot.TrackData.Artwork = await updater.Thumbnail.ToBytes();
+                                }
+
+                                updater.Update();
+
+                                if (token.IsCancellationRequested) return;
+
+                                if (ArtworkChanged?.HasListeners() == true)
+                                {
+                                    ArtworkChanged?.Invoke(this, new ArtworkModel { Artwork = (npsmInfoSnapshot?.TrackData?.Artwork ?? await updater.Thumbnail.ToBytes()) });
+                                }
                             }
-
-                            updater.Update();
-
-                            if (token.IsCancellationRequested) return;
-
-                            if (ArtworkChanged?.HasListeners() == true)
+                            catch (Exception ex)
                             {
-                                ArtworkChanged?.Invoke(this, new ArtworkModel { Artwork = (_npsmInfo?.TrackData?.Artwork ?? await updater.Thumbnail.ToBytes()) });
+                                Logger.Error(TAG, ex, "Error saving NPSM artwork");
+                            }
+                            finally
+                            {
+                                artworkTask.TrySetResult(true);
                             }
                         }
-                        catch (Exception ex)
-                        {
-                            Logger.Error(TAG, ex, "Error saving NPSM artwork");
-                        }
-
-                        artworkTask.SetResult(true);
                     });
+
+                    if (!enqueued)
+                    {
+                        thumbnailStream.Dispose();
+                        artworkTask.TrySetResult(true);
+                    }
                 }
 
                 _currentTrack = _npsmInfo?.TrackData;
@@ -308,102 +343,120 @@ namespace iTunes.SMTC.AppleMusic
 
         private void MediaPlaybackSource_MediaPlaybackDataChanged(object sender, MediaPlaybackDataChangedArgs e)
         {
-            switch (e.DataChangedEvent)
+            try
             {
-                case MediaPlaybackDataChangedEvent.PlaybackInfoChanged:
-                    {
-                        var wasPlaying = _isPlaying;
-                        UpdatePlaybackInfo(e.MediaPlaybackDataSource);
-
-                        // Queue up notification
-                        if (!wasPlaying && _isPlaying)
+                switch (e.DataChangedEvent)
+                {
+                    case MediaPlaybackDataChangedEvent.PlaybackInfoChanged:
                         {
-                            if (Settings.ShowTrackToast)
+                            var wasPlaying = _isPlaying;
+                            UpdatePlaybackInfo(e.MediaPlaybackDataSource);
+
+                            // Queue up notification
+                            if (!wasPlaying && _isPlaying)
                             {
-                                _ = ShowToastNotification(_currentTrack);
-                            }
-                        }
-
-                        if (((!wasPlaying && _isPlaying) || (!_isPlaying && wasPlaying)) && PlayerStateChanged?.HasListeners() == true)
-                        {
-                            if (!UseMediaSession)
-                            {
-                                PlayerStateChanged?.Invoke(this, GetAMPlayerInfo()?.ToPlayerStateModel(true));
-                            }
-                            else
-                            {
-                                PlayerStateChanged?.Invoke(this, _npsmInfo?.ToPlayerStateModel(true));
-                            }
-                        }
-                    }
-                    break;
-                case MediaPlaybackDataChangedEvent.MediaInfoChanged:
-                    {
-                        var prevTrack = _currentTrack?.Copy();
-                        UpdateMediaProperties(e.MediaPlaybackDataSource);
-
-                        // Queue up notification
-                        if ((prevTrack == null || !Equals(prevTrack, _currentTrack)))
-                        {
-                            if (Settings.ShowTrackToast)
-                            {
-                                _ = ShowToastNotification(_currentTrack);
-                            }
-
-                            // Skip empty track events
-                            if (!(_isPlaying && _currentTrack?.IsEmpty == true) && TrackChanged?.HasListeners() == true)
-                            {
-                                TrackChanged?.Invoke(this, _npsmInfo.ToPlayerStateModel(true));
-                            }
-                        }
-                        else if (prevTrack != null && _currentTrack != null && prevTrack.Artwork?.AsSpan().SequenceEqual(_currentTrack.Artwork) != true)
-                        {
-                            ResetArtworkToken();
-                            var token = artworkCts.Token;
-
-                            // Check for artwork change
-                            ArtworkDispatcher.TryEnqueue(async () =>
-                            {
-                                if (token.IsCancellationRequested) return;
-
-                                var updater = _systemMediaTransportControls.DisplayUpdater;
-                                updater.Thumbnail = RandomAccessStreamReference.CreateFromFile(await StorageFile.GetFileFromPathAsync(_artworkUri.LocalPath));
-                                updater.Update();
-
-                                _currentTrack.Artwork = await updater.Thumbnail.ToBytes();
-
-                                if (token.IsCancellationRequested) return;
-
-                                if (ArtworkChanged?.HasListeners() == true)
+                                if (Settings.ShowTrackToast)
                                 {
-                                    ArtworkChanged?.Invoke(this, new ArtworkModel { Artwork = await updater.Thumbnail.ToBytes() });
+                                    _ = ShowToastNotification(_currentTrack);
                                 }
-                            });
-                        }
-                    }
-                    break;
-                case MediaPlaybackDataChangedEvent.TimelinePropertiesChanged:
-                    {
-                        var prevTrack = _currentTrack?.Copy();
-                        UpdateTimeline(e.MediaPlaybackDataSource);
+                            }
 
-                        // Queue up notification
-                        if (_currentTrack != null && _npsmInfo != null && Equals(prevTrack, _currentTrack) && (_npsmInfo.TrackProgress == 0 || _npsmInfo.TrackProgress == _currentTrack.Duration))
-                        {
-                            if (TrackChanged?.HasListeners() == true)
+                            if (((!wasPlaying && _isPlaying) || (!_isPlaying && wasPlaying)) && PlayerStateChanged?.HasListeners() == true)
                             {
-                                if (!UseMediaSession)
+                                var state = !UseMediaSession
+                                    ? GetAMPlayerInfo()?.ToPlayerStateModel(true)
+                                    : _npsmInfo?.ToPlayerStateModel(true);
+
+                                if (state != null)
                                 {
-                                    TrackChanged?.Invoke(this, GetAMPlayerInfo().ToPlayerStateModel(true));
+                                    PlayerStateChanged?.Invoke(this, state);
                                 }
-                                else
+                            }
+                        }
+                        break;
+                    case MediaPlaybackDataChangedEvent.MediaInfoChanged:
+                        {
+                            var prevTrack = _currentTrack?.Copy();
+                            UpdateMediaProperties(e.MediaPlaybackDataSource);
+
+                            // Queue up notification
+                            if ((prevTrack == null || !Equals(prevTrack, _currentTrack)))
+                            {
+                                if (Settings.ShowTrackToast)
+                                {
+                                    _ = ShowToastNotification(_currentTrack);
+                                }
+
+                                // Skip empty track events
+                                if (!(_isPlaying && _currentTrack?.IsEmpty == true) && TrackChanged?.HasListeners() == true && _npsmInfo != null)
                                 {
                                     TrackChanged?.Invoke(this, _npsmInfo.ToPlayerStateModel(true));
                                 }
                             }
+                            else if (prevTrack != null && _currentTrack != null && prevTrack.Artwork?.AsSpan().SequenceEqual(_currentTrack.Artwork) != true)
+                            {
+                                ResetArtworkToken();
+                                var token = artworkCts.Token;
+                                var trackSnapshot = _currentTrack;
+
+                                // Check for artwork change
+                                ArtworkDispatcher.TryEnqueue(async () =>
+                                {
+                                    try
+                                    {
+                                        if (token.IsCancellationRequested || _artworkUri == null) return;
+
+                                        var updater = _systemMediaTransportControls.DisplayUpdater;
+                                        updater.Thumbnail = RandomAccessStreamReference.CreateFromFile(await StorageFile.GetFileFromPathAsync(_artworkUri.LocalPath));
+                                        updater.Update();
+
+                                        if (trackSnapshot != null)
+                                        {
+                                            trackSnapshot.Artwork = await updater.Thumbnail.ToBytes();
+                                        }
+
+                                        if (token.IsCancellationRequested) return;
+
+                                        if (ArtworkChanged?.HasListeners() == true)
+                                        {
+                                            ArtworkChanged?.Invoke(this, new ArtworkModel { Artwork = trackSnapshot?.Artwork ?? await updater.Thumbnail.ToBytes() });
+                                        }
+                                    }
+                                    catch (Exception ex)
+                                    {
+                                        Logger.Error(TAG, ex, "Error updating NPSM artwork");
+                                    }
+                                });
+                            }
                         }
-                    }
-                    break;
+                        break;
+                    case MediaPlaybackDataChangedEvent.TimelinePropertiesChanged:
+                        {
+                            var prevTrack = _currentTrack?.Copy();
+                            UpdateTimeline(e.MediaPlaybackDataSource);
+
+                            // Queue up notification
+                            if (_currentTrack != null && _npsmInfo != null && Equals(prevTrack, _currentTrack) && (_npsmInfo.TrackProgress == 0 || _npsmInfo.TrackProgress == _currentTrack.Duration))
+                            {
+                                if (TrackChanged?.HasListeners() == true)
+                                {
+                                    var state = !UseMediaSession
+                                        ? GetAMPlayerInfo()?.ToPlayerStateModel(true)
+                                        : _npsmInfo?.ToPlayerStateModel(true);
+
+                                    if (state != null)
+                                    {
+                                        TrackChanged?.Invoke(this, state);
+                                    }
+                                }
+                            }
+                        }
+                        break;
+                }
+            }
+            catch (Exception ex)
+            {
+                Logger.Error(TAG, ex, "Error handling NPSM media playback data change");
             }
         }
     }

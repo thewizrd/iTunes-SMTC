@@ -12,28 +12,34 @@ namespace iTunes.SMTC.iTunes.Extensions
     {
         public static TrackMetadata GetMetadata(this IITTrack track)
         {
+            if (track == null)
+            {
+                return null;
+            }
+
             var metadata = new TrackMetadata();
 
             try
             {
-                metadata.DatabaseID = track?.TrackDatabaseID ?? 0;
-                metadata.Artist = track?.Artist;
-                metadata.Album = track?.Album;
-                metadata.Name = track?.Name;
-                metadata.TrackNumber = (uint)track?.TrackNumber;
+                metadata.DatabaseID = track.TrackDatabaseID;
+                metadata.Artist = track.Artist;
+                metadata.Album = track.Album;
+                metadata.Name = track.Name;
+                metadata.TrackNumber = (uint)Math.Max(0, track.TrackNumber);
 
-                metadata.StartTime = track?.Start ?? 0;
-                metadata.EndTime = track?.Finish ?? 0;
-                metadata.Duration = track?.Duration ?? 0;
+                metadata.StartTime = track.Start;
+                metadata.EndTime = track.Finish;
+                metadata.Duration = track.Duration;
 
-                metadata.Artwork = track?.Artwork?.Cast<IITArtwork>()?.FirstOrDefault();
+                metadata.Artwork = track.Artwork?.Cast<IITArtwork>()?.FirstOrDefault();
+                return metadata;
             }
             catch (Exception ex)
             {
+                metadata.Dispose();
                 SentrySdk.CaptureException(ex);
+                return null;
             }
-
-            return metadata;
         }
 
         public static void PlayOrResume(this iTunesApp _iTunesApp)

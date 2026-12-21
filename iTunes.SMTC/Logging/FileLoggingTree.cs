@@ -14,34 +14,44 @@ namespace iTunes.SMTC.Logging
 
         private static bool ranCleanup = false;
 
+        private readonly object _lock = new();
         private FileStream fileStream;
         private StreamWriter writer;
         private Timer flushTimer;
+        private bool disposed;
 
         public FileLoggingTree()
             : base()
         {
-            flushTimer = new Timer(TimeSpan.FromSeconds(5).TotalMilliseconds);
+            flushTimer = new Timer(TimeSpan.FromSeconds(5).TotalMilliseconds)
+            {
+                AutoReset = false
+            };
             flushTimer.Elapsed += (s, e) =>
             {
-                if (writer != null)
-                {
-                    lock (writer)
-                    {
-                        writer.Flush();
-                    }
-                }
+                FlushSafe();
             };
             flushTimer.Disposed += (s, e) =>
             {
-                if (writer != null)
-                {
-                    lock (writer)
-                    {
-                        writer.Flush();
-                    }
-                }
+                FlushSafe();
             };
+        }
+
+        private void FlushSafe()
+        {
+            lock (_lock)
+            {
+                if (disposed || writer == null)
+                {
+                    return;
+                }
+
+                try
+                {
+                    writer.Flush();
+                }
+                catch { }
+            }
         }
 
         protected override void Log(TimberLog.LoggerLevel loggerLevel, string category, string message,
@@ -72,16 +82,27 @@ namespace iTunes.SMTC.Logging
                 if (!Directory.Exists(directory))
                     Directory.CreateDirectory(directory);
 
-                if (fileStream == null || fileStream.Name != path)
+                lock (_lock)
                 {
-                    fileStream?.Flush();
-                    fileStream?.Dispose();
-                    fileStream = File.Open(path, FileMode.Append, FileAccess.Write, FileShare.Read);
-                    writer = new StreamWriter(fileStream, Encoding.UTF8, 4096);
-                }
+                    if (disposed)
+                    {
+                        return;
+                    }
 
-                lock (writer)
-                {
+                    if (fileStream == null || fileStream.Name != path)
+                    {
+                        try
+                        {
+                            writer?.Flush();
+                            writer?.Dispose();
+                            fileStream?.Dispose();
+                        }
+                        catch { }
+
+                        fileStream = File.Open(path, FileMode.Append, FileAccess.Write, FileShare.Read);
+                        writer = new StreamWriter(fileStream, Encoding.UTF8, 4096);
+                    }
+
                     flushTimer.Stop();
                     writer.Write(new StringBuilder().AppendJoin('|', logTimeStamp, priorityTag,
                         category ?? string.Empty));
@@ -149,9 +170,23 @@ namespace iTunes.SMTC.Logging
 
         public void Dispose()
         {
-            flushTimer?.Dispose();
-            writer?.Dispose();
-            fileStream?.Dispose();
+            lock (_lock)
+            {
+                if (disposed)
+                {
+                    return;
+                }
+
+                disposed = true;
+                try { flushTimer?.Stop(); } catch { }
+                try { writer?.Flush(); } catch { }
+                try { writer?.Dispose(); } catch { }
+                try { fileStream?.Dispose(); } catch { }
+                try { flushTimer?.Dispose(); } catch { }
+
+                writer = null;
+                fileStream = null;
+            }
         }
     }
 }
