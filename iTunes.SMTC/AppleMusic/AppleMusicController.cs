@@ -116,7 +116,6 @@ namespace iTunes.SMTC.AppleMusic
                         // clear info
                         //_currentTrack?.Dispose();
                         _currentTrack = null;
-                        _currentVolume = null;
 
                         if (_systemMediaTransportControls?.DisplayUpdater?.Type != MediaPlaybackType.Unknown)
                         {

@@ -2,19 +2,15 @@
 using iTunes.SMTC.Logging;
 using iTunes.SMTC.Utils;
 using NAudio.CoreAudioApi;
-using NAudio.CoreAudioApi.Interfaces;
-using System.Diagnostics;
 
 namespace iTunes.SMTC.AppleMusic
 {
-    public partial class AppleMusicController : IMMNotificationClient, IAudioSessionEventsHandler
+    public partial class AppleMusicController
     {
         private MMDeviceEnumerator MMDeviceEnumerator;
+        private MMDeviceNotificationClient MMDeviceNotificationClient;
         private MMDevice MMDevice;
-        private AudioSessionManager MMAudioSessionManager;
-        private AudioSessionControl MMAudioSession;
-
-        private const string AUDIO_SESSION_PROCESS = "AMPLibraryAgent";
+        private AudioEndpointVolume MMAudioEndpointVolume;
 
         private void StartNAudioService()
         {
@@ -29,9 +25,11 @@ namespace iTunes.SMTC.AppleMusic
                 {
                     // This functionality is only supported on Windows Vista or newer.
                     MMDeviceEnumerator ??= new MMDeviceEnumerator();
-                    MMDeviceEnumerator.RegisterEndpointNotificationCallback(this);
-                    ReloadSession(MMDeviceEnumerator);
-                    PlayerStateChanged += NAudio_PlayerStateChanged;
+                    MMDeviceNotificationClient = MMDeviceEnumerator.CreateNotificationClient();
+                    // Register notifications
+                    MMDeviceNotificationClient.DefaultDeviceChanged += OnDefaultDeviceChanged;
+
+                    ReloadAudioEndpoint(MMDeviceEnumerator);
                 }
                 catch (Exception ex)
                 {
@@ -40,85 +38,44 @@ namespace iTunes.SMTC.AppleMusic
             }
         }
 
-        private void ReloadSession(MMDeviceEnumerator deviceEnumerator)
+        private void ReloadAudioEndpoint(MMDeviceEnumerator deviceEnumerator)
         {
-            UnloadAudioSession();
+            UnloadAudioEndpoint();
+
             if (deviceEnumerator != null)
             {
-                if (deviceEnumerator.HasDefaultAudioEndpoint(DataFlow.Render, Role.Multimedia))
+                try
                 {
-                    MMDevice = deviceEnumerator.GetDefaultAudioEndpoint(DataFlow.Render, Role.Multimedia);
-                }
-                else
-                {
-                    MMDevice = null;
-                }
-
-                if (MMDevice != null)
-                {
-                    MMAudioSessionManager = MMDevice.AudioSessionManager;
-                    MMAudioSessionManager.OnSessionCreated += MMAudioSessionManager_OnSessionCreated;
-
-                    var amplProcesses = Process.GetProcessesByName(AUDIO_SESSION_PROCESS);
-
-                    for (int i = 0; i < amplProcesses.Length; i++)
+                    if (deviceEnumerator.HasDefaultAudioEndpoint(DataFlow.Render, Role.Multimedia))
                     {
-                        var amplProcess = amplProcesses[i];
-                        var sessionFound = false;
+                        MMDevice = deviceEnumerator.GetDefaultAudioEndpoint(DataFlow.Render, Role.Multimedia);
+                    }
+                    else
+                    {
+                        MMDevice = null;
+                    }
 
-                        if (amplProcess != null)
-                        {
-                            var sessions = MMAudioSessionManager.Sessions;
-
-                            for (int j = 0; j < sessions.Count; j++)
-                            {
-                                var session = sessions[j];
-
-                                if (session.GetProcessID == amplProcess.Id && (session.State == AudioSessionState.AudioSessionStateActive || session.AudioMeterInformation?.PeakValues?.Count > 0))
-                                {
-                                    MMAudioSession = session;
-                                    sessionFound = true;
-                                    break;
-                                }
-                            }
-
-                            if (sessionFound)
-                            {
-                                LoadAudioSession();
-                            }
-                        }
+                    if (MMDevice != null)
+                    {
+                        MMAudioEndpointVolume = MMDevice.AudioEndpointVolume;
+                        LoadAudioEndpoint();
                     }
                 }
-            }
-        }
-
-        private void MMAudioSessionManager_OnSessionCreated(object sender, IAudioSessionControl newSession)
-        {
-            var amplProcesses = Process.GetProcessesByName(AUDIO_SESSION_PROCESS);
-
-            for (int i = 0; i < amplProcesses.Length; i++)
-            {
-                var amplProcess = amplProcesses[i];
-
-                if (newSession is AudioSessionControl ctrl && ctrl.GetProcessID == amplProcess.Id && (ctrl.State == AudioSessionState.AudioSessionStateActive || ctrl.AudioMeterInformation?.PeakValues?.Count > 0))
+                catch (Exception ex)
                 {
-                    UnloadAudioSession();
-
-                    MMAudioSession = ctrl;
-
-                    LoadAudioSession();
-                    break;
+                    Logger.Error(TAG, ex, "Error reloading NAudio endpoint");
+                    UnloadAudioEndpoint();
                 }
             }
         }
 
-        private void LoadAudioSession()
+        private void LoadAudioEndpoint()
         {
-            if (MMAudioSession != null)
+            if (MMAudioEndpointVolume != null)
             {
-                MMAudioSession.RegisterEventClient(this);
+                MMAudioEndpointVolume.OnVolumeNotification += MMAudioEndpointVolume_OnVolumeNotification;
 
-                UpdateVolumeState(MMAudioSession.SimpleAudioVolume);
+                UpdateVolumeState(MMAudioEndpointVolume);
 
                 if (VolumeStateChanged?.HasListeners() == true)
                 {
@@ -129,13 +86,25 @@ namespace iTunes.SMTC.AppleMusic
 
         private void StopNAudioService()
         {
-            PlayerStateChanged -= NAudio_PlayerStateChanged;
+            UnloadAudioEndpoint();
+
+            if (MMDeviceNotificationClient != null)
+            {
+                try
+                {
+                    MMDeviceNotificationClient.DefaultDeviceChanged -= OnDefaultDeviceChanged;
+                    MMDeviceNotificationClient?.Dispose();
+                }
+                catch (Exception ex)
+                {
+                    Logger.Error(TAG, ex, "Error stopping NAudio notification client");
+                }
+            }
 
             if (MMDeviceEnumerator != null)
             {
                 try
                 {
-                    MMDeviceEnumerator.UnregisterEndpointNotificationCallback(this);
                     MMDeviceEnumerator?.Dispose();
                 }
                 catch (Exception ex)
@@ -145,116 +114,85 @@ namespace iTunes.SMTC.AppleMusic
             }
 
             MMDeviceEnumerator = null;
-            MMDevice = null;
-            MMAudioSessionManager = null;
-            MMAudioSession = null;
+            MMDeviceNotificationClient = null;
         }
 
-        private void UnloadAudioSession()
+        private void UnloadAudioEndpoint()
         {
             try
             {
-                MMAudioSession?.UnRegisterEventClient(this);
-                MMAudioSession?.Dispose();
-
-                if (MMAudioSessionManager != null)
+                if (MMAudioEndpointVolume != null)
                 {
-                    MMAudioSessionManager.OnSessionCreated -= MMAudioSessionManager_OnSessionCreated;
-                    MMAudioSessionManager?.Dispose();
+                    MMAudioEndpointVolume.OnVolumeNotification -= MMAudioEndpointVolume_OnVolumeNotification;
+                    MMAudioEndpointVolume?.Dispose();
                 }
 
                 MMDevice?.Dispose();
             }
             catch (Exception ex)
             {
-                Logger.Error(TAG, ex, "Error unloading NAudio session");
+                Logger.Error(TAG, ex, "Error unloading NAudio endpoint");
             }
 
             MMDevice = null;
-            MMAudioSessionManager = null;
-            MMAudioSession = null;
+            MMAudioEndpointVolume = null;
+            _currentVolume = null;
         }
 
-        private void UpdateVolumeState(SimpleAudioVolume audioVolume)
+        private void UpdateVolumeState(AudioEndpointVolume audioVolume)
         {
-            _currentVolume ??= new Model.VolumeState();
-            _currentVolume.Volume = audioVolume.Volume;
+            _currentVolume ??= new VolumeState();
+            _currentVolume.Volume = audioVolume.MasterVolumeLevelScalar;
             _currentVolume.IsMuted = audioVolume.Mute;
         }
 
         public void UpdateVolume(float volume)
         {
-            if (MMAudioSession != null)
+            if (MMAudioEndpointVolume != null)
             {
-                MMAudioSession.SimpleAudioVolume.Volume = volume;
+                try
+                {
+                    MMAudioEndpointVolume.MasterVolumeLevelScalar = Math.Clamp(volume, 0f, 1f);
+                }
+                catch (Exception ex)
+                {
+                    Logger.Error(TAG, ex, "Error updating system volume");
+                }
             }
         }
 
         public void Mute(bool isMuted = true)
         {
-            if (MMAudioSession != null)
+            if (MMAudioEndpointVolume != null)
             {
-                MMAudioSession.SimpleAudioVolume.Mute = isMuted;
+                try
+                {
+                    MMAudioEndpointVolume.Mute = isMuted;
+                }
+                catch (Exception ex)
+                {
+                    Logger.Error(TAG, ex, "Error updating system mute state");
+                }
             }
         }
 
-        public void OnDeviceStateChanged(string deviceId, DeviceState newState) { }
-
-        public void OnDeviceAdded(string pwstrDeviceId) { }
-
-        public void OnDeviceRemoved(string deviceId) { }
-
-        public void OnDefaultDeviceChanged(DataFlow flow, Role role, string defaultDeviceId)
+        private void OnDefaultDeviceChanged(object sender, DefaultDeviceChangedEventArgs args)
         {
-            if (flow == DataFlow.Render && role == Role.Multimedia)
+            if (args.Flow == DataFlow.Render && args.Role == Role.Multimedia)
             {
-                ReloadSession(MMDeviceEnumerator);
+                ReloadAudioEndpoint(MMDeviceEnumerator);
             }
         }
 
-        public void OnPropertyValueChanged(string pwstrDeviceId, PropertyKey key) { }
-
-        public void OnVolumeChanged(float volume, bool isMuted)
+        private void MMAudioEndpointVolume_OnVolumeNotification(AudioVolumeNotificationData data)
         {
-            _currentVolume ??= new Model.VolumeState();
-            _currentVolume.Volume = volume;
-            _currentVolume.IsMuted = isMuted;
+            _currentVolume ??= new VolumeState();
+            _currentVolume.Volume = data.MasterVolume;
+            _currentVolume.IsMuted = data.Muted;
 
             if (VolumeStateChanged?.HasListeners() == true)
             {
                 VolumeStateChanged?.Invoke(this, _currentVolume);
-            }
-        }
-
-        public void OnDisplayNameChanged(string displayName) { }
-
-        public void OnIconPathChanged(string iconPath) { }
-
-        public void OnChannelVolumeChanged(uint channelCount, nint newVolumes, uint channelIndex) { }
-
-        public void OnGroupingParamChanged(ref Guid groupingId) { }
-
-        public void OnStateChanged(AudioSessionState state)
-        {
-            // Find the active session
-            if (state != AudioSessionState.AudioSessionStateActive && MMDeviceEnumerator != null)
-            {
-                ReloadSession(MMDeviceEnumerator);
-            }
-        }
-
-        public void OnSessionDisconnected(AudioSessionDisconnectReason disconnectReason)
-        {
-            UnloadAudioSession();
-        }
-
-        private void NAudio_PlayerStateChanged(object sender, PlayerStateModel e)
-        {
-            // Reload active session if current is inactive and player is playing
-            if (e.IsPlaying && MMDeviceEnumerator != null &&
-                MMAudioSession != null && MMAudioSession.State != AudioSessionState.AudioSessionStateActive)
-            {
-                ReloadSession(MMDeviceEnumerator);
             }
         }
     }
