@@ -1,15 +1,15 @@
-﻿using AMWindow = iTunes.SMTC.AppleMusic.Model.AMWindow;
-using iTunes.SMTC.iTunes.Extensions;
+﻿using iTunes.SMTC.iTunes.Extensions;
 using iTunes.SMTC.iTunes.Model;
 using iTunes.SMTC.Logging;
+using iTunes.SMTC.Utils;
 using iTunesLib;
 using Microsoft.Toolkit.Uwp.Notifications;
 using System.Diagnostics;
 using System.Runtime.InteropServices;
 using Windows.Media;
-using Windows.Storage;
 using Windows.Storage.Streams;
 using Windows.System;
+using AMWindow = iTunes.SMTC.AppleMusic.Model.AMWindow;
 using Timer = System.Timers.Timer;
 
 namespace iTunes.SMTC.iTunes
@@ -27,6 +27,10 @@ namespace iTunes.SMTC.iTunes
 
         private bool _isPlaying = false;
         private bool _metadataEmpty = true;
+        private bool _hasArtwork = false;
+        private bool _fallbackArtworkAttempted = false;
+        private int _artworkRetryCount = 0;
+        private int _smtcUpdateId = 0;
         private volatile bool _isStopped = true;
         private int _isPolling = 0;
 
@@ -34,14 +38,18 @@ namespace iTunes.SMTC.iTunes
         private TrackMetadata _currentTrack;
         private readonly DispatcherQueueController iTunesDispatcherCtrl;
         private readonly DispatcherQueue iTunesDispatcher;
+        private readonly iTunesFlaUIArtwork _flaUiArtwork = new();
 
         private DispatcherQueueTimer _timelineTimer;
         private Timer _statusTimer;
         private Timer _delayStartTimer;
 
         private Uri _artworkUri;
+        private string _artworkDirectory;
+        private byte[] _lastFlaUiArtworkBytes;
 
         private CancellationTokenSource cts = null;
+        private CancellationTokenSource _fallbackArtworkCts = null;
 
         public override string Key => "iTunes";
         public override bool IsEnabled => Settings.EnableiTunesController;
@@ -87,6 +95,162 @@ namespace iTunes.SMTC.iTunes
                 _currentTrack?.Dispose();
                 _currentTrack = track;
             }
+        }
+
+        private static bool IsSameTrack(TrackMetadata a, TrackMetadata b)
+        {
+            if (a == null || b == null)
+            {
+                return false;
+            }
+
+            if (a.IsInLibrary && b.IsInLibrary)
+            {
+                return a.DatabaseID == b.DatabaseID;
+            }
+
+            // Non-library Apple Music tracks can report transient or zero DatabaseIDs across COM calls;
+            // compare metadata fields instead so the same song isn't treated as a new track on every poll.
+            return string.Equals(a.Name, b.Name, StringComparison.Ordinal) &&
+                   string.Equals(a.Artist, b.Artist, StringComparison.Ordinal) &&
+                   string.Equals(a.Album, b.Album, StringComparison.Ordinal);
+        }
+
+        private void CancelFallbackArtwork()
+        {
+            var old = Interlocked.Exchange(ref _fallbackArtworkCts, null);
+            try
+            {
+                old?.Cancel();
+                old?.Dispose();
+            }
+            catch { }
+        }
+
+        private void QueueFallbackArtwork(TrackMetadata track)
+        {
+            if (track == null || track.IsInLibrary || _fallbackArtworkAttempted || _isStopped)
+            {
+                return;
+            }
+
+            _fallbackArtworkAttempted = true;
+            CancelFallbackArtwork();
+
+            var fallbackCts = new CancellationTokenSource();
+            var previous = Interlocked.Exchange(ref _fallbackArtworkCts, fallbackCts);
+            try
+            {
+                previous?.Cancel();
+                previous?.Dispose();
+            }
+            catch { }
+
+            var token = fallbackCts.Token;
+            var artist = track.Artist;
+            var album = track.Album;
+            var name = track.Name;
+            var duration = track.Duration;
+            var trackNumber = track.TrackNumber;
+            var previousTrackBytes = _lastFlaUiArtworkBytes;
+
+            void ApplyIfStillCurrent(byte[] capturedBytes)
+            {
+                iTunesDispatcher.TryEnqueue(() =>
+                {
+                    try
+                    {
+                        if (token.IsCancellationRequested || _isStopped || _currentTrack == null)
+                        {
+                            return;
+                        }
+
+                        if (!string.Equals(_currentTrack.Name, name, StringComparison.Ordinal) ||
+                            !string.Equals(_currentTrack.Artist, artist, StringComparison.Ordinal) ||
+                            !string.Equals(_currentTrack.Album, album, StringComparison.Ordinal))
+                        {
+                            return;
+                        }
+
+                        SaveArtworkBytes(capturedBytes);
+                        _hasArtwork = true;
+                        UpdateSMTCDisplay(_currentTrack, capturedBytes);
+                    }
+                    catch (Exception ex)
+                    {
+                        Logger.Debug(TAG, ex, "Error applying fallback iTunes artwork");
+                    }
+                });
+            }
+
+            Task.Run(async () =>
+            {
+                try
+                {
+                    // 1. Primary fallback: Apple Music web search (music.apple.com) -> 2. Secondary fallback: iTunes Search API
+                    var onlineBytes = await iTunesArtworkLookup.FetchArtworkAsync(
+                        artist,
+                        album,
+                        name,
+                        duration,
+                        trackNumber,
+                        token);
+
+                    if (token.IsCancellationRequested || _isStopped)
+                    {
+                        return;
+                    }
+
+                    if (onlineBytes != null && onlineBytes.Length > 0)
+                    {
+                        ApplyIfStillCurrent(onlineBytes);
+                        return;
+                    }
+
+                    // 3. Final backup: FlaUI LCD artwork capture from the iTunes window
+                    int[] delaysMs = [250, 650, 1200];
+                    byte[] appliedBytes = null;
+
+                    foreach (var delayMs in delaysMs)
+                    {
+                        await Task.Delay(delayMs, token);
+
+                        if (token.IsCancellationRequested || _isStopped)
+                        {
+                            return;
+                        }
+
+                        var bytes = _flaUiArtwork.CaptureArtwork();
+                        if (bytes == null || bytes.Length == 0)
+                        {
+                            continue;
+                        }
+
+                        bool sameAsPreviousTrack = previousTrackBytes != null && bytes.AsSpan().SequenceEqual(previousTrackBytes);
+                        if (sameAsPreviousTrack && appliedBytes == null)
+                        {
+                            continue;
+                        }
+
+                        if (appliedBytes != null && bytes.AsSpan().SequenceEqual(appliedBytes))
+                        {
+                            break;
+                        }
+
+                        appliedBytes = bytes;
+                        _lastFlaUiArtworkBytes = bytes;
+                        ApplyIfStillCurrent(bytes);
+                    }
+                }
+                catch (OperationCanceledException)
+                {
+                    // Track changed or stopped
+                }
+                catch (Exception ex)
+                {
+                    Logger.Debug(TAG, ex, "Error in fallback iTunes artwork retrieval");
+                }
+            });
         }
 
         private static bool IsComDisconnected(COMException ex)
@@ -216,24 +380,55 @@ namespace iTunes.SMTC.iTunes
                                 if (currentTrack == null)
                                 {
                                     _isPlaying = false;
+                                    _hasArtwork = false;
+                                    _fallbackArtworkAttempted = false;
+                                    _artworkRetryCount = 0;
+                                    CancelFallbackArtwork();
                                     // Only update if track is N/A and metadata is populated
                                     if (!_metadataEmpty)
                                     {
-                                        UpdateSMTCDisplay(null);
+                                        UpdateSMTCDisplay(null, null);
                                     }
                                     SetCurrentTrack(null);
                                 }
-                                else if (_currentTrack == null || _currentTrack.DatabaseID != currentTrack.DatabaseID)
+                                else if (!IsSameTrack(_currentTrack, currentTrack))
                                 {
                                     _isPlaying = isPlaying;
-                                    SaveArtwork(currentTrack);
-                                    UpdateSMTCDisplay(currentTrack);
+                                    _fallbackArtworkAttempted = false;
+                                    _artworkRetryCount = 0;
+                                    var artworkBytes = SaveArtwork(currentTrack, out _hasArtwork);
+                                    UpdateSMTCDisplay(currentTrack, artworkBytes);
 
                                     if (_isPlaying && Settings.ShowTrackToast)
                                     {
                                         ShowToastNotification(currentTrack);
                                     }
                                     SetCurrentTrack(currentTrack);
+
+                                    if (!_hasArtwork)
+                                    {
+                                        QueueFallbackArtwork(currentTrack);
+                                    }
+                                    else
+                                    {
+                                        CancelFallbackArtwork();
+                                    }
+                                }
+                                else if (!_hasArtwork && _artworkRetryCount < 5 && currentTrack.Artwork != null)
+                                {
+                                    _artworkRetryCount++;
+                                    var artworkBytes = SaveArtwork(currentTrack, out _hasArtwork);
+                                    if (_hasArtwork)
+                                    {
+                                        CancelFallbackArtwork();
+                                        _isPlaying = isPlaying;
+                                        UpdateSMTCDisplay(currentTrack, artworkBytes);
+                                        SetCurrentTrack(currentTrack);
+                                    }
+                                    else
+                                    {
+                                        currentTrack.Dispose();
+                                    }
                                 }
                                 else if (_isPlaying != isPlaying)
                                 {
@@ -309,53 +504,151 @@ namespace iTunes.SMTC.iTunes
             catch (Exception ex)
             {
                 Logger.Error(TAG, ex, "Error connecting to iTunes");
-                SentrySdk.CaptureException(ex);
             }
         }
 
-        private void SaveArtwork(TrackMetadata track)
+        private string EnsureArtworkDirectory()
         {
-            if (_artworkUri == null)
+            if (_artworkDirectory == null)
             {
-                try
-                {
 #if UNPACKAGEDDEBUG || UNPACKAGEDRELEASE
-                    var BasePath = Environment.GetFolderPath(Environment.SpecialFolder.LocalApplicationData, Environment.SpecialFolderOption.Create);
-                    var AppPath = Path.Combine(BasePath, "iTunes.SMTC");
-                    Directory.CreateDirectory(AppPath);
-                    var FilePath = Path.Combine(AppPath, "artwork.img");
-                    _artworkUri = new Uri(FilePath);
+                var basePath = Environment.GetFolderPath(Environment.SpecialFolder.LocalApplicationData, Environment.SpecialFolderOption.Create);
+                _artworkDirectory = Path.Combine(basePath, "iTunes.SMTC", "Artwork");
 #else
-                    var BaseFolder = ApplicationData.Current.LocalCacheFolder;
-                    var ArtworkFolderPath = Path.Combine(BaseFolder.Path, "Artwork");
-                    Directory.CreateDirectory(ArtworkFolderPath);
-                    var ArtworkFilePath = Path.Combine(ArtworkFolderPath, "artwork.img");
-                    _artworkUri = new Uri(ArtworkFilePath);
+                var baseFolder = ApplicationData.Current.LocalCacheFolder;
+                _artworkDirectory = Path.Combine(baseFolder.Path, "Artwork");
 #endif
-                }
-                catch (Exception ex)
+                Directory.CreateDirectory(_artworkDirectory);
+            }
+
+            return _artworkDirectory;
+        }
+
+        private static string GetArtworkExtension(ITArtworkFormat format)
+        {
+            return format switch
+            {
+                ITArtworkFormat.ITArtworkFormatJPEG => ".jpg",
+                ITArtworkFormat.ITArtworkFormatPNG => ".png",
+                ITArtworkFormat.ITArtworkFormatBMP => ".bmp",
+                _ => ".jpg",
+            };
+        }
+
+        private void CleanupOldArtworkFiles(string directory, string keepFilePath)
+        {
+            try
+            {
+                foreach (var file in Directory.EnumerateFiles(directory, "itunes_artwork_*"))
                 {
-                    Logger.Error(TAG, ex, "Error initializing iTunes artwork path");
-                    return;
+                    if (!string.Equals(file, keepFilePath, StringComparison.OrdinalIgnoreCase))
+                    {
+                        try
+                        {
+                            File.Delete(file);
+                        }
+                        catch
+                        {
+                            // File may still be locked by an active toast notification; it will be cleaned up next time
+                        }
+                    }
                 }
+            }
+            catch { }
+        }
+
+        private void SaveArtworkBytes(byte[] bytes)
+        {
+            if (bytes == null || bytes.Length == 0)
+            {
+                return;
+            }
+
+            try
+            {
+                var artworkDir = EnsureArtworkDirectory();
+                var ext = (bytes.Length >= 4 && bytes[0] == 0x89 && bytes[1] == 0x50 && bytes[2] == 0x4E && bytes[3] == 0x47)
+                    ? ".png"
+                    : ".jpg";
+                var filePath = Path.Combine(artworkDir, $"itunes_artwork_{Guid.NewGuid():N}{ext}");
+                File.WriteAllBytes(filePath, bytes);
+                _artworkUri = new Uri(filePath);
+                CleanupOldArtworkFiles(artworkDir, filePath);
+            }
+            catch (Exception ex)
+            {
+                Logger.Debug(TAG, ex, "Error writing online iTunes artwork to disk");
+            }
+        }
+
+        private byte[] SaveArtwork(TrackMetadata track, out bool hasTrackArtwork)
+        {
+            hasTrackArtwork = false;
+            string artworkDir;
+
+            try
+            {
+                artworkDir = EnsureArtworkDirectory();
+            }
+            catch (Exception ex)
+            {
+                Logger.Error(TAG, ex, "Error initializing iTunes artwork directory");
+                return null;
             }
 
             try
             {
                 if (track?.Artwork != null)
                 {
-                    // Save artwork to file
-                    track.Artwork.SaveArtworkToFile(_artworkUri.LocalPath);
-                    return;
-                }
+                    var ext = GetArtworkExtension(track.Artwork.Format);
+                    var filePath = Path.Combine(artworkDir, $"itunes_artwork_{Guid.NewGuid():N}{ext}");
 
-                // Delete artwork or replace with empty
-                Properties.Resources.no_artwork.Save(_artworkUri.LocalPath);
+                    // Save artwork to a unique file so iTunes never collides with locked SMTC/toast files
+                    track.Artwork.SaveArtworkToFile(filePath);
+
+                    if (File.Exists(filePath))
+                    {
+                        var bytes = File.ReadAllBytes(filePath);
+                        if (bytes.Length > 0)
+                        {
+                            _artworkUri = new Uri(filePath);
+                            hasTrackArtwork = true;
+                            CleanupOldArtworkFiles(artworkDir, filePath);
+                            return bytes;
+                        }
+                    }
+                }
+                else if (track != null && !track.IsInLibrary &&
+                         iTunesArtworkLookup.TryGetCachedArtwork(track.Artist, track.Album, track.Name, out var cachedBytes) &&
+                         cachedBytes?.Length > 0)
+                {
+                    SaveArtworkBytes(cachedBytes);
+                    hasTrackArtwork = true;
+                    return cachedBytes;
+                }
             }
             catch (Exception ex)
             {
                 Logger.Error(TAG, ex, "Error saving iTunes artwork");
-                SentrySdk.CaptureException(ex);
+            }
+
+            // Fallback to placeholder artwork
+            try
+            {
+                var fallbackPath = Path.Combine(artworkDir, "itunes_no_artwork.jpg");
+                var fallbackBytes = Properties.Resources.no_artwork.ToBytes();
+                if (!File.Exists(fallbackPath))
+                {
+                    File.WriteAllBytes(fallbackPath, fallbackBytes);
+                }
+                _artworkUri = new Uri(fallbackPath);
+                CleanupOldArtworkFiles(artworkDir, null);
+                return fallbackBytes;
+            }
+            catch (Exception ex)
+            {
+                Logger.Error(TAG, ex, "Error saving fallback iTunes artwork");
+                return null;
             }
         }
 
@@ -581,6 +874,11 @@ namespace iTunes.SMTC.iTunes
 
                 _isPlaying = false;
                 _metadataEmpty = true;
+                _hasArtwork = false;
+                _fallbackArtworkAttempted = false;
+                _artworkRetryCount = 0;
+                _lastFlaUiArtworkBytes = null;
+                CancelFallbackArtwork();
 
                 try
                 {
@@ -640,12 +938,23 @@ namespace iTunes.SMTC.iTunes
                     var playerState = _iTunesApp?.PlayerState ?? ITPlayerState.ITPlayerStateStopped;
 
                     _isPlaying = currentTrack != null && playerState == ITPlayerState.ITPlayerStatePlaying;
+                    _fallbackArtworkAttempted = false;
+                    _artworkRetryCount = 0;
 
-                    SaveArtwork(currentTrack);
-                    UpdateSMTCDisplay(currentTrack);
+                    var artworkBytes = SaveArtwork(currentTrack, out _hasArtwork);
+                    UpdateSMTCDisplay(currentTrack, artworkBytes);
                     UpdateSMTCTimelineCore(currentTrack);
 
                     SetCurrentTrack(currentTrack);
+
+                    if (currentTrack != null && !_hasArtwork)
+                    {
+                        QueueFallbackArtwork(currentTrack);
+                    }
+                    else
+                    {
+                        CancelFallbackArtwork();
+                    }
 
                     if (_isPlaying)
                     {
@@ -676,12 +985,23 @@ namespace iTunes.SMTC.iTunes
 
                     var track = GetCurrentTrack(iTrack)?.GetMetadata();
 
-                    if (_currentTrack == null || _currentTrack.DatabaseID != track?.DatabaseID)
+                    if (!IsSameTrack(_currentTrack, track))
                     {
                         _isPlaying = isPlaying;
-                        SaveArtwork(track);
-                        UpdateSMTCDisplay(track);
+                        _fallbackArtworkAttempted = false;
+                        _artworkRetryCount = 0;
+                        var artworkBytes = SaveArtwork(track, out _hasArtwork);
+                        UpdateSMTCDisplay(track, artworkBytes);
                         SetCurrentTrack(track);
+
+                        if (track != null && !_hasArtwork)
+                        {
+                            QueueFallbackArtwork(track);
+                        }
+                        else
+                        {
+                            CancelFallbackArtwork();
+                        }
                     }
                     else if (_isPlaying != isPlaying)
                     {
@@ -718,11 +1038,38 @@ namespace iTunes.SMTC.iTunes
 
                     var track = GetCurrentTrack(iTrack)?.GetMetadata();
 
-                    if (_currentTrack == null || _currentTrack.DatabaseID != track?.DatabaseID)
+                    if (!IsSameTrack(_currentTrack, track))
                     {
                         _isPlaying = isPlaying;
-                        SaveArtwork(track);
-                        UpdateSMTCDisplay(track);
+                        _fallbackArtworkAttempted = false;
+                        _artworkRetryCount = 0;
+                        var artworkBytes = SaveArtwork(track, out _hasArtwork);
+                        UpdateSMTCDisplay(track, artworkBytes);
+                        SetCurrentTrack(track);
+
+                        if (track != null && !_hasArtwork)
+                        {
+                            QueueFallbackArtwork(track);
+                        }
+                        else
+                        {
+                            CancelFallbackArtwork();
+                        }
+
+                        if (Settings.ShowTrackToast)
+                        {
+                            ShowToastNotification(_currentTrack);
+                        }
+                    }
+                    else if (!_hasArtwork && track?.Artwork != null)
+                    {
+                        _isPlaying = isPlaying;
+                        var artworkBytes = SaveArtwork(track, out _hasArtwork);
+                        if (_hasArtwork)
+                        {
+                            CancelFallbackArtwork();
+                        }
+                        UpdateSMTCDisplay(track, artworkBytes);
                         SetCurrentTrack(track);
                     }
                     else if (_isPlaying != isPlaying)
@@ -730,15 +1077,15 @@ namespace iTunes.SMTC.iTunes
                         _isPlaying = isPlaying;
                         UpdateSMTCPlaybackState(track);
                         track?.Dispose();
+
+                        if (Settings.ShowTrackToast)
+                        {
+                            ShowToastNotification(_currentTrack);
+                        }
                     }
                     else
                     {
                         track?.Dispose();
-                    }
-
-                    if (Settings.ShowTrackToast)
-                    {
-                        ShowToastNotification(_currentTrack);
                     }
 
                     _timelineTimer?.Start();
@@ -763,12 +1110,30 @@ namespace iTunes.SMTC.iTunes
                     _statusTimer?.Stop();
 
                     var currentTrack = GetCurrentTrack(iTrack)?.GetMetadata();
-                    if (currentTrack != null)
+                    if (IsSameTrack(_currentTrack, currentTrack) && (_hasArtwork || _fallbackArtworkAttempted))
                     {
-                        SaveArtwork(currentTrack);
+                        currentTrack?.Dispose();
+                        return;
                     }
-                    UpdateSMTCDisplay(currentTrack);
+
+                    _fallbackArtworkAttempted = false;
+                    _artworkRetryCount = 0;
+                    var artworkBytes = currentTrack != null ? SaveArtwork(currentTrack, out _hasArtwork) : null;
+                    if (currentTrack == null)
+                    {
+                        _hasArtwork = false;
+                    }
+                    UpdateSMTCDisplay(currentTrack, artworkBytes);
                     SetCurrentTrack(currentTrack);
+
+                    if (currentTrack != null && !_hasArtwork)
+                    {
+                        QueueFallbackArtwork(currentTrack);
+                    }
+                    else
+                    {
+                        CancelFallbackArtwork();
+                    }
                 }
                 catch (Exception ex)
                 {
@@ -797,12 +1162,41 @@ namespace iTunes.SMTC.iTunes
             return currentTrack;
         }
 
-        private void UpdateSMTCDisplay(TrackMetadata currentTrack)
+        private void UpdateSMTCDisplay(TrackMetadata currentTrack, byte[] artworkBytes)
         {
+            var updateId = Interlocked.Increment(ref _smtcUpdateId);
+
             iTunesDispatcher.TryEnqueue(async () =>
             {
                 try
                 {
+                    if (updateId != _smtcUpdateId)
+                    {
+                        return;
+                    }
+
+                    // Prepare thumbnail in memory BEFORE touching DisplayUpdater so ClearAll() and Update()
+                    // execute atomically with no await in between and no file-locking races with SMTC.
+                    RandomAccessStreamReference thumbnail = null;
+                    if (currentTrack != null && artworkBytes != null && artworkBytes.Length > 0)
+                    {
+                        try
+                        {
+                            using var memStream = new MemoryStream(artworkBytes, writable: false);
+                            var ras = await memStream.CopyToRandomAccessStream();
+                            thumbnail = RandomAccessStreamReference.CreateFromStream(ras);
+                        }
+                        catch (Exception ex)
+                        {
+                            Logger.Error(TAG, ex, "Error creating iTunes artwork stream");
+                        }
+                    }
+
+                    if (updateId != _smtcUpdateId)
+                    {
+                        return;
+                    }
+
                     var playerState = _iTunesApp?.PlayerState ?? ITPlayerState.ITPlayerStateStopped;
 
                     switch (playerState)
@@ -843,19 +1237,7 @@ namespace iTunes.SMTC.iTunes
                         updater.MusicProperties.AlbumTitle = currentTrack.Album;
                         updater.MusicProperties.Title = currentTrack.Name;
                         updater.MusicProperties.TrackNumber = currentTrack.TrackNumber;
-
-                        if (_artworkUri != null)
-                        {
-                            try
-                            {
-                                updater.Thumbnail = RandomAccessStreamReference.CreateFromFile(await StorageFile.GetFileFromPathAsync(_artworkUri.LocalPath));
-                            }
-                            catch (Exception ex)
-                            {
-                                Logger.Error(TAG, ex, "Error loading iTunes artwork thumbnail");
-                                SentrySdk.CaptureException(ex);
-                            }
-                        }
+                        updater.Thumbnail = thumbnail;
 
                         _metadataEmpty = false;
                     }
@@ -988,6 +1370,7 @@ namespace iTunes.SMTC.iTunes
             {
                 ResetToken();
                 var token = cts.Token;
+                var artworkUri = _artworkUri;
 
                 iTunesDispatcher.TryEnqueue(() =>
                 {
@@ -1009,9 +1392,9 @@ namespace iTunes.SMTC.iTunes
                             .AddText(track.Album, AdaptiveTextStyle.Body, hintMaxLines: 1)
                             .AddAudio(null, silent: true); // Disable sound
 
-                        if (_artworkUri != null)
+                        if (artworkUri != null)
                         {
-                            builder.AddAppLogoOverride(_artworkUri);
+                            builder.AddAppLogoOverride(artworkUri);
                         }
 
                         builder.Show(async (t) =>
@@ -1050,6 +1433,7 @@ namespace iTunes.SMTC.iTunes
 
                 _delayStartTimer?.Dispose();
                 _statusTimer?.Dispose();
+                _flaUiArtwork.Dispose();
 
                 SetCurrentTrack(null);
             }

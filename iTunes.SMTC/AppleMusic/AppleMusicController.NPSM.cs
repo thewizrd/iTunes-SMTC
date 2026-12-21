@@ -225,24 +225,31 @@ namespace iTunes.SMTC.AppleMusic
                             {
                                 if (token.IsCancellationRequested) return;
 
-                                var file = await SaveArtwork(thumbnailStream);
+                                var bytes = await SaveArtwork(thumbnailStream);
 
                                 if (token.IsCancellationRequested) return;
 
-                                updater.Thumbnail = RandomAccessStreamReference.CreateFromStream(await thumbnailStream.CopyToRandomAccessStream());
+                                var thumbnail = await CreateThumbnailFromBytesAsync(bytes);
+
+                                if (token.IsCancellationRequested) return;
+
+                                updater.Thumbnail = thumbnail;
+                                updater.Update();
+
+                                var artworkChanged = npsmInfoSnapshot?.TrackData?.Artwork == null ||
+                                    bytes == null ||
+                                    !bytes.AsSpan().SequenceEqual(npsmInfoSnapshot.TrackData.Artwork);
 
                                 if (npsmInfoSnapshot?.TrackData != null)
                                 {
-                                    npsmInfoSnapshot.TrackData.Artwork = await updater.Thumbnail.ToBytes();
+                                    npsmInfoSnapshot.TrackData.Artwork = bytes;
                                 }
-
-                                updater.Update();
 
                                 if (token.IsCancellationRequested) return;
 
-                                if (ArtworkChanged?.HasListeners() == true)
+                                if (artworkChanged && ArtworkChanged?.HasListeners() == true)
                                 {
-                                    ArtworkChanged?.Invoke(this, new ArtworkModel { Artwork = (npsmInfoSnapshot?.TrackData?.Artwork ?? await updater.Thumbnail.ToBytes()) });
+                                    ArtworkChanged?.Invoke(this, new ArtworkModel { Artwork = bytes });
                                 }
                             }
                             catch (Exception ex)
@@ -392,41 +399,6 @@ namespace iTunes.SMTC.AppleMusic
                                 {
                                     TrackChanged?.Invoke(this, _npsmInfo.ToPlayerStateModel(true));
                                 }
-                            }
-                            else if (prevTrack != null && _currentTrack != null && prevTrack.Artwork?.AsSpan().SequenceEqual(_currentTrack.Artwork) != true)
-                            {
-                                ResetArtworkToken();
-                                var token = artworkCts.Token;
-                                var trackSnapshot = _currentTrack;
-
-                                // Check for artwork change
-                                ArtworkDispatcher.TryEnqueue(async () =>
-                                {
-                                    try
-                                    {
-                                        if (token.IsCancellationRequested || _artworkUri == null) return;
-
-                                        var updater = _systemMediaTransportControls.DisplayUpdater;
-                                        updater.Thumbnail = RandomAccessStreamReference.CreateFromFile(await StorageFile.GetFileFromPathAsync(_artworkUri.LocalPath));
-                                        updater.Update();
-
-                                        if (trackSnapshot != null)
-                                        {
-                                            trackSnapshot.Artwork = await updater.Thumbnail.ToBytes();
-                                        }
-
-                                        if (token.IsCancellationRequested) return;
-
-                                        if (ArtworkChanged?.HasListeners() == true)
-                                        {
-                                            ArtworkChanged?.Invoke(this, new ArtworkModel { Artwork = trackSnapshot?.Artwork ?? await updater.Thumbnail.ToBytes() });
-                                        }
-                                    }
-                                    catch (Exception ex)
-                                    {
-                                        Logger.Error(TAG, ex, "Error updating NPSM artwork");
-                                    }
-                                });
                             }
                         }
                         break;

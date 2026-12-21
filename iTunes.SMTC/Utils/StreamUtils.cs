@@ -17,10 +17,13 @@ namespace iTunes.SMTC.Utils
 
             var randomAccessStream = new InMemoryRandomAccessStream();
             using (var outputStream = randomAccessStream.GetOutputStreamAt(0))
+            using (var writeStream = outputStream.AsStreamForWrite())
             {
-                stream.CopyTo(outputStream.AsStreamForWrite());
+                await stream.CopyToAsync(writeStream);
+                await writeStream.FlushAsync();
                 await outputStream.FlushAsync();
             }
+            randomAccessStream.Seek(0);
             return randomAccessStream;
         }
     }

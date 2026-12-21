@@ -25,6 +25,7 @@ namespace iTunes.SMTC.iTunes.Model
         public int EndTime { get; set; }
 
         public IITArtwork Artwork { get; set; }
+        public bool IsInLibrary { get; set; }
 
         #region Disposable
         private bool disposedValue;

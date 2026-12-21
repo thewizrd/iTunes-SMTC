@@ -1,10 +1,7 @@
-﻿using iTunesLib;
-using System;
-using System.Collections.Generic;
-using System.Linq;
-using System.Text;
-using System.Threading.Tasks;
-using iTunes.SMTC.iTunes.Model;
+﻿using iTunes.SMTC.iTunes.Model;
+using iTunes.SMTC.Logging;
+using iTunesLib;
+using System.Runtime.InteropServices;
 
 namespace iTunes.SMTC.iTunes.Extensions
 {
@@ -31,14 +28,68 @@ namespace iTunes.SMTC.iTunes.Extensions
                 metadata.EndTime = track.Finish;
                 metadata.Duration = track.Duration;
 
-                metadata.Artwork = track.Artwork?.Cast<IITArtwork>()?.FirstOrDefault();
+                metadata.IsInLibrary = IsTrackInLibrary(track);
+
+                var artworkCollection = track.Artwork;
+                if (artworkCollection != null)
+                {
+                    try
+                    {
+                        if (artworkCollection.Count > 0)
+                        {
+                            metadata.Artwork = artworkCollection[1];
+                        }
+                    }
+                    finally
+                    {
+                        try { Marshal.ReleaseComObject(artworkCollection); } catch { }
+                    }
+                }
+
                 return metadata;
             }
             catch (Exception ex)
             {
                 metadata.Dispose();
-                SentrySdk.CaptureException(ex);
+                Logger.WriteLine(LoggerLevel.Error, ex);
                 return null;
+            }
+        }
+
+        private static bool IsTrackInLibrary(IITTrack track)
+        {
+            if (track.TrackDatabaseID <= 0 || track.Kind != ITTrackKind.ITTrackKindFile)
+            {
+                return false;
+            }
+
+            IITPlaylist playlist = null;
+            IITSource source = null;
+            try
+            {
+                playlist = track.Playlist;
+                if (playlist == null)
+                {
+                    return false;
+                }
+
+                source = playlist.Source;
+                return source != null && source.Kind == ITSourceKind.ITSourceKindLibrary;
+            }
+            catch
+            {
+                return false;
+            }
+            finally
+            {
+                if (source != null)
+                {
+                    try { Marshal.ReleaseComObject(source); } catch { }
+                }
+                if (playlist != null)
+                {
+                    try { Marshal.ReleaseComObject(playlist); } catch { }
+                }
             }
         }
 

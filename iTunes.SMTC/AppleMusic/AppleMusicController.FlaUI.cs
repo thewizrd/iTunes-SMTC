@@ -685,22 +685,24 @@ namespace iTunes.SMTC.AppleMusic
                                 {
                                     if (token.IsCancellationRequested) return;
 
-                                    using var memoryStream = new MemoryStream(buf, false);
-                                    var file = await SaveArtwork(memoryStream);
-                                    updater.Thumbnail = RandomAccessStreamReference.CreateFromStream(await memoryStream.CopyToRandomAccessStream());
+                                    var bytes = await SaveArtworkBytes(buf);
+
+                                    if (token.IsCancellationRequested) return;
+
+                                    updater.Thumbnail = await CreateThumbnailFromBytesAsync(bytes);
                                     updater.Update();
 
                                     if (token.IsCancellationRequested) return;
 
                                     if (ArtworkChanged?.HasListeners() == true)
                                     {
-                                        ArtworkChanged?.Invoke(this, new ArtworkModel { Artwork = await updater.Thumbnail.ToBytes() });
+                                        ArtworkChanged?.Invoke(this, new ArtworkModel { Artwork = bytes });
                                     }
                                 }
                                 catch (Exception ex)
                                 {
                                     Logger.Error(TAG, ex, "Error updating artwork from buffer");
-                                    try { await SaveArtwork(null); } catch { }
+                                    try { await SaveArtworkBytes(null); } catch { }
                                 }
                                 finally
                                 {
@@ -726,23 +728,25 @@ namespace iTunes.SMTC.AppleMusic
                                     if (token.IsCancellationRequested) return;
 
                                     using var stream = source?.GetThumbnailStream();
-                                    var file = await SaveArtwork(stream);
+                                    var bytes = await SaveArtwork(stream);
 
-                                    if (stream != null)
+                                    if (token.IsCancellationRequested) return;
+
+                                    if (bytes != null && bytes.Length > 0)
                                     {
-                                        updater.Thumbnail = RandomAccessStreamReference.CreateFromStream(await stream.CopyToRandomAccessStream());
+                                        updater.Thumbnail = await CreateThumbnailFromBytesAsync(bytes);
                                         updater.Update();
 
                                         if (info.TrackData != null)
                                         {
-                                            info.TrackData.Artwork = await updater.Thumbnail.ToBytes();
+                                            info.TrackData.Artwork = bytes;
                                         }
 
                                         if (token.IsCancellationRequested) return;
 
                                         if (ArtworkChanged?.HasListeners() == true)
                                         {
-                                            ArtworkChanged?.Invoke(this, new ArtworkModel { Artwork = info?.TrackData?.Artwork ?? await updater.Thumbnail.ToBytes() });
+                                            ArtworkChanged?.Invoke(this, new ArtworkModel { Artwork = bytes });
                                         }
                                     }
                                 }
@@ -772,7 +776,11 @@ namespace iTunes.SMTC.AppleMusic
                                 {
                                     if (token.IsCancellationRequested) return;
 
-                                    await SaveArtwork(null);
+                                    var bytes = await SaveArtworkBytes(null);
+                                    if (token.IsCancellationRequested) return;
+
+                                    updater.Thumbnail = await CreateThumbnailFromBytesAsync(bytes);
+                                    updater.Update();
                                 }
                                 catch (Exception ex)
                                 {
@@ -807,13 +815,11 @@ namespace iTunes.SMTC.AppleMusic
                                 {
                                     if (token.IsCancellationRequested) return;
 
-                                    var file = await SaveArtwork(null);
+                                    var bytes = await SaveArtworkBytes(null);
+                                    if (token.IsCancellationRequested) return;
 
-                                    if (file != null)
-                                    {
-                                        updater.Thumbnail = RandomAccessStreamReference.CreateFromFile(file);
-                                        updater.Update();
-                                    }
+                                    updater.Thumbnail = await CreateThumbnailFromBytesAsync(bytes);
+                                    updater.Update();
                                 }
                                 catch (Exception ex)
                                 {

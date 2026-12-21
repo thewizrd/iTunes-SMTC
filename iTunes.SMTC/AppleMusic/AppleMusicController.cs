@@ -5,6 +5,7 @@ using Microsoft.Toolkit.Uwp.Notifications;
 using System.Diagnostics;
 using Windows.Media;
 using Windows.Storage;
+using Windows.Storage.Streams;
 using Windows.System;
 using Timer = System.Timers.Timer;
 
@@ -30,6 +31,7 @@ namespace iTunes.SMTC.AppleMusic
         public override bool IsEnabled => Settings.EnableAppleMusicController;
 
         private Uri _artworkUri;
+        private string _artworkDirectory;
 
         private CancellationTokenSource toastCts = null;
         private CancellationTokenSource artworkCts = null;
@@ -381,7 +383,7 @@ namespace iTunes.SMTC.AppleMusic
 
                     byte[] arr = new byte[roStream.Length];
 
-                    await roStream.ReadAsync(arr);
+                    await roStream.ReadExactlyAsync(arr);
 
                     return arr;
                 }
@@ -391,59 +393,121 @@ namespace iTunes.SMTC.AppleMusic
             return null;
         }
 
-        private async Task<IStorageFile> SaveArtwork(Stream artworkStream)
+        private string EnsureArtworkDirectory()
         {
-            if (_artworkUri == null)
+            if (_artworkDirectory == null)
             {
 #if UNPACKAGEDDEBUG || UNPACKAGEDRELEASE
-                var BasePath = Environment.GetFolderPath(Environment.SpecialFolder.LocalApplicationData, Environment.SpecialFolderOption.Create);
-                var AppPath = Path.Combine(BasePath, "iTunes.SMTC");
-                Directory.CreateDirectory(AppPath);
-                var FilePath = Path.Combine(AppPath, "artwork.img");
-                _artworkUri = new Uri(FilePath);
+                var basePath = Environment.GetFolderPath(Environment.SpecialFolder.LocalApplicationData, Environment.SpecialFolderOption.Create);
+                _artworkDirectory = Path.Combine(basePath, "iTunes.SMTC", "Artwork");
 #else
-                var BaseFolder = ApplicationData.Current.LocalCacheFolder;
-                var ArtworkFolderPath = Path.Combine(BaseFolder.Path, "Artwork");
-                Directory.CreateDirectory(ArtworkFolderPath);
-                var ArtworkFilePath = Path.Combine(ArtworkFolderPath, "artwork.img");
-                _artworkUri = new Uri(ArtworkFilePath);
+                var baseFolder = ApplicationData.Current.LocalCacheFolder;
+                _artworkDirectory = Path.Combine(baseFolder.Path, "Artwork");
 #endif
-
-                try
-                {
-                    if (!File.Exists(_artworkUri.LocalPath))
-                    {
-                        File.Create(_artworkUri.LocalPath).Dispose();
-                    }
-                }
-                catch (Exception ex)
-                {
-                    Logger.Error(TAG, ex, "Error creating artwork file");
-                }
+                Directory.CreateDirectory(_artworkDirectory);
             }
 
-            IStorageFile file = null;
+            return _artworkDirectory;
+        }
+
+        private static string DetectImageExtension(byte[] bytes)
+        {
+            if (bytes != null && bytes.Length >= 4)
+            {
+                // PNG: 89 50 4E 47
+                if (bytes[0] == 0x89 && bytes[1] == 0x50 && bytes[2] == 0x4E && bytes[3] == 0x47)
+                    return ".png";
+                // JPEG: FF D8 FF
+                if (bytes[0] == 0xFF && bytes[1] == 0xD8 && bytes[2] == 0xFF)
+                    return ".jpg";
+                // BMP: 42 4D
+                if (bytes[0] == 0x42 && bytes[1] == 0x4D)
+                    return ".bmp";
+                // WEBP: RIFF....WEBP
+                if (bytes.Length >= 12 &&
+                    bytes[0] == 0x52 && bytes[1] == 0x49 && bytes[2] == 0x46 && bytes[3] == 0x46 &&
+                    bytes[8] == 0x57 && bytes[9] == 0x45 && bytes[10] == 0x42 && bytes[11] == 0x50)
+                    return ".webp";
+            }
+
+            return ".jpg";
+        }
+
+        private void CleanupOldArtworkFiles(string directory, string keepFilePath)
+        {
             try
             {
-                file = await StorageFile.GetFileFromPathAsync(_artworkUri.LocalPath);
+                foreach (var file in Directory.EnumerateFiles(directory, "am_artwork_*"))
+                {
+                    if (!string.Equals(file, keepFilePath, StringComparison.OrdinalIgnoreCase))
+                    {
+                        try
+                        {
+                            File.Delete(file);
+                        }
+                        catch
+                        {
+                            // File may still be locked by an active toast notification; it will be cleaned up next time
+                        }
+                    }
+                }
+            }
+            catch { }
+        }
 
-                if (artworkStream != null && artworkStream.Length > 0)
+        private async Task<byte[]> SaveArtwork(Stream artworkStream)
+        {
+            byte[] bytes = null;
+
+            if (artworkStream != null)
+            {
+                try
                 {
                     if (artworkStream.CanSeek)
                     {
                         artworkStream.Seek(0, SeekOrigin.Begin);
                     }
 
-                    using var fs = await file.OpenAsync(FileAccessMode.ReadWrite);
-                    fs.Size = 0;
-                    using var fsWrite = fs.AsStreamForWrite();
-                    await artworkStream.CopyToAsync(fsWrite);
-                    await fsWrite.FlushAsync();
+                    using var ms = new MemoryStream();
+                    await artworkStream.CopyToAsync(ms);
+                    if (ms.Length > 0)
+                    {
+                        bytes = ms.ToArray();
+                    }
                 }
-                else
+                catch (Exception ex)
                 {
-                    // Delete artwork or replace with empty
-                    Properties.Resources.no_artwork.Save(_artworkUri.LocalPath);
+                    Logger.Error(TAG, ex, "Error reading artwork stream");
+                }
+            }
+
+            return await SaveArtworkBytes(bytes);
+        }
+
+        private async Task<byte[]> SaveArtworkBytes(byte[] artworkBytes)
+        {
+            string artworkDir;
+            try
+            {
+                artworkDir = EnsureArtworkDirectory();
+            }
+            catch (Exception ex)
+            {
+                Logger.Error(TAG, ex, "Error initializing artwork directory");
+                return artworkBytes;
+            }
+
+            try
+            {
+                if (artworkBytes != null && artworkBytes.Length > 0)
+                {
+                    var ext = DetectImageExtension(artworkBytes);
+                    var filePath = Path.Combine(artworkDir, $"am_artwork_{Guid.NewGuid():N}{ext}");
+
+                    await File.WriteAllBytesAsync(filePath, artworkBytes);
+                    _artworkUri = new Uri(filePath);
+                    CleanupOldArtworkFiles(artworkDir, filePath);
+                    return artworkBytes;
                 }
             }
             catch (Exception ex)
@@ -451,7 +515,36 @@ namespace iTunes.SMTC.AppleMusic
                 Logger.Error(TAG, ex, "Error saving artwork file");
             }
 
-            return file;
+            // Fallback to placeholder artwork
+            try
+            {
+                var fallbackPath = Path.Combine(artworkDir, "am_no_artwork.jpg");
+                var fallbackBytes = Properties.Resources.no_artwork.ToBytes();
+                if (!File.Exists(fallbackPath))
+                {
+                    await File.WriteAllBytesAsync(fallbackPath, fallbackBytes);
+                }
+                _artworkUri = new Uri(fallbackPath);
+                CleanupOldArtworkFiles(artworkDir, null);
+                return fallbackBytes;
+            }
+            catch (Exception ex)
+            {
+                Logger.Error(TAG, ex, "Error saving fallback artwork file");
+                return null;
+            }
+        }
+
+        private static async Task<RandomAccessStreamReference> CreateThumbnailFromBytesAsync(byte[] bytes)
+        {
+            if (bytes == null || bytes.Length == 0)
+            {
+                return null;
+            }
+
+            using var memStream = new MemoryStream(bytes, writable: false);
+            var ras = await memStream.CopyToRandomAccessStream();
+            return RandomAccessStreamReference.CreateFromStream(ras);
         }
 
         private Task ShowToastNotification(TrackMetadata track)

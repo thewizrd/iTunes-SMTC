@@ -106,6 +106,7 @@ namespace iTunes.SMTC.Logging
                     flushTimer.Stop();
                     writer.Write(new StringBuilder().AppendJoin('|', logTimeStamp, priorityTag,
                         category ?? string.Empty));
+                    writer.Write('|');
                     writer.WriteLine(message);
                     flushTimer.Start();
                 }

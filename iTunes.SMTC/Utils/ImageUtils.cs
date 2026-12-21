@@ -21,7 +21,7 @@ namespace iTunes.SMTC.Utils
 
                 byte[] arr = new byte[roStream.Length];
 
-                await roStream.ReadAsync(arr);
+                await roStream.ReadExactlyAsync(arr);
 
                 return arr;
             }
