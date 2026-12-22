@@ -194,7 +194,7 @@ namespace iTunes.SMTC.Remote
 
             var state = await session.GetPlayerStateAsync(includeArtwork) ?? new PlayerStateModel { IsPlaying = false };
             state.SessionId ??= session.Key;
-            state.VolumeState ??= VolumeService.CurrentVolume;
+            state.VolumeState = VolumeService.CurrentVolume ?? state.VolumeState;
             return state;
         }
 
@@ -416,7 +416,7 @@ namespace iTunes.SMTC.Remote
             {
                 var payload = state?.Clone(includeArtwork: true) ?? new PlayerStateModel { IsPlaying = false };
                 payload.SessionId = session.Key;
-                payload.VolumeState ??= VolumeService.CurrentVolume;
+                payload.VolumeState = VolumeService.CurrentVolume ?? payload.VolumeState;
                 PublishEvent(new EventMessage(EventType.TrackChange, payload));
             }
         }
@@ -459,7 +459,7 @@ namespace iTunes.SMTC.Remote
             {
                 var payload = state.Clone(includeArtwork: state.Artwork != null);
                 payload.SessionId = session.Key;
-                payload.VolumeState ??= VolumeService.CurrentVolume;
+                payload.VolumeState = VolumeService.CurrentVolume ?? payload.VolumeState;
                 PublishEvent(new EventMessage(EventType.PlayerStateChanged, payload));
             }
         }
@@ -523,7 +523,7 @@ namespace iTunes.SMTC.Remote
                     state = new PlayerStateModel { IsPlaying = false };
                 }
 
-                state.VolumeState ??= VolumeService.CurrentVolume;
+                state.VolumeState = VolumeService.CurrentVolume ?? state.VolumeState;
                 PublishEvent(new EventMessage(EventType.TrackChange, state));
             }
             catch (Exception ex)
