@@ -121,7 +121,7 @@ namespace iTunes.SMTC.Logging
                 var AppPath = Path.Combine(BasePath, "iTunes.SMTC");
                 var logsDirectory = Path.Combine(AppPath, "logs");
 #else
-                var logsDirectory = Path.Combine(ApplicationData.Current.LocalFolder.Path, "logs");
+                var logsDirectory = Path.Combine(Windows.Storage.ApplicationData.Current.LocalFolder.Path, "logs");
 #endif
                 FileLoggingTree.CleanupLogs(logsDirectory);
             });

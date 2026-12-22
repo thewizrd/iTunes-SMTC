@@ -591,7 +591,7 @@ namespace iTunes.SMTC.iTunes
                 var basePath = Environment.GetFolderPath(Environment.SpecialFolder.LocalApplicationData, Environment.SpecialFolderOption.Create);
                 _artworkDirectory = Path.Combine(basePath, "iTunes.SMTC", "Artwork");
 #else
-                var baseFolder = ApplicationData.Current.LocalCacheFolder;
+                var baseFolder = Windows.Storage.ApplicationData.Current.LocalCacheFolder;
                 _artworkDirectory = Path.Combine(baseFolder.Path, "Artwork");
 #endif
                 Directory.CreateDirectory(_artworkDirectory);
