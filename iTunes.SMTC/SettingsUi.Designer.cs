@@ -30,6 +30,7 @@
             PlayerPluginsLabel = new Label();
             iTunesSwitch = new CheckBox();
             AppleMusicSwitch = new CheckBox();
+            ExternalSmtcSwitch = new CheckBox();
             AMRemoteSeparator = new ToolStripSeparator();
             AMRemoteMenuItem = new ToolStripMenuItem();
             TaskbarIconCtxMenu.SuspendLayout();
@@ -111,7 +112,7 @@
             // VersionCodeText
             // 
             VersionCodeText.Anchor = AnchorStyles.Bottom | AnchorStyles.Right;
-            VersionCodeText.Location = new Point(201, 204);
+            VersionCodeText.Location = new Point(201, 233);
             VersionCodeText.Margin = new Padding(0);
             VersionCodeText.Name = "VersionCodeText";
             VersionCodeText.Size = new Size(83, 23);
@@ -156,6 +157,20 @@
             AppleMusicSwitch.Text = "Apple Music";
             AppleMusicSwitch.UseVisualStyleBackColor = true;
             // 
+            // ExternalSmtcSwitch
+            // 
+            ExternalSmtcSwitch.AutoSize = true;
+            ExternalSmtcSwitch.Checked = true;
+            ExternalSmtcSwitch.CheckState = CheckState.Checked;
+            ExternalSmtcSwitch.Location = new Point(19, 207);
+            ExternalSmtcSwitch.Margin = new Padding(10, 5, 10, 5);
+            ExternalSmtcSwitch.Name = "ExternalSmtcSwitch";
+            ExternalSmtcSwitch.Size = new Size(141, 19);
+            ExternalSmtcSwitch.TabIndex = 8;
+            ExternalSmtcSwitch.Tag = "ExternalSmtc";
+            ExternalSmtcSwitch.Text = "Other Media Sessions";
+            ExternalSmtcSwitch.UseVisualStyleBackColor = true;
+            // 
             // AMRemoteSeparator
             // 
             AMRemoteSeparator.Name = "AMRemoteSeparator";
@@ -176,7 +191,8 @@
             // 
             AutoScaleDimensions = new SizeF(7F, 15F);
             AutoScaleMode = AutoScaleMode.Font;
-            ClientSize = new Size(284, 226);
+            ClientSize = new Size(284, 255);
+            Controls.Add(ExternalSmtcSwitch);
             Controls.Add(AppleMusicSwitch);
             Controls.Add(iTunesSwitch);
             Controls.Add(PlayerPluginsLabel);
@@ -209,6 +225,7 @@
         private Label PlayerPluginsLabel;
         private CheckBox iTunesSwitch;
         private CheckBox AppleMusicSwitch;
+        private CheckBox ExternalSmtcSwitch;
         private ToolStripMenuItem TitleMenuItem;
         private ToolStripSeparator TitleSeparator;
         private ToolStripMenuItem AMRemoteMenuItem;

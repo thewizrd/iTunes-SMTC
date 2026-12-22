@@ -73,6 +73,13 @@ namespace iTunes.SMTC
                 }
                 ControllerRegistry.Clear();
 
+                if (_externalSmtcWatcher != null)
+                {
+                    _externalSmtcWatcher.SessionsChanged -= ExternalSmtcWatcher_SessionsChanged;
+                    _externalSmtcWatcher.Dispose();
+                    _externalSmtcWatcher = null;
+                }
+
                 Remote.RemoteMediaServer.Instance.Dispose();
 
                 components?.Dispose();

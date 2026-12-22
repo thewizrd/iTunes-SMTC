@@ -11,6 +11,7 @@ namespace iTunes.SMTC
         public static bool EnableCrashReporting { get { return GetEnableCrashReporting(); } set { SetEnableCrashReporting(value); } }
         public static bool EnableiTunesController { get { return GetEnableiTunesController(); } set { SetEnableiTunesController(value); } }
         public static bool EnableAppleMusicController { get { return GetEnableAMPreviewController(); } set { SetEnableAMPreviewController(value); } }
+        public static bool EnableExternalSmtcSessions { get { return GetEnableExternalSmtcSessions(); } set { SetEnableExternalSmtcSessions(value); } }
 
 #if UNPACKAGEDDEBUG || UNPACKAGEDRELEASE
         private static bool GetShowTrackToast()
@@ -67,6 +68,17 @@ namespace iTunes.SMTC
             Properties.Settings.Default.EnableAMPreviewController = value;
             Properties.Settings.Default.Save();
         }
+
+        private static bool GetEnableExternalSmtcSessions()
+        {
+            return Properties.Settings.Default.EnableExternalSmtcSessions;
+        }
+
+        private static void SetEnableExternalSmtcSessions(bool value)
+        {
+            Properties.Settings.Default.EnableExternalSmtcSessions = value;
+            Properties.Settings.Default.Save();
+        }
 #else
         private static readonly ApplicationDataContainer LocalSettings = ApplicationData.Current.LocalSettings;
 
@@ -76,6 +88,7 @@ namespace iTunes.SMTC
         private const string KEY_ENABLECRASHREPORT = "key_enablecrashreport";
         private const string KEY_ENABLEITUNESCTRLR = "key_enableitunesctrlr";
         private const string KEY_ENABLEAMPREVIEWCTRLR = "key_enableampreviewctrlr";
+        private const string KEY_ENABLEEXTERNALSMTC = "key_enableexternalsmtc";
         #endregion Settings Keys
 
         private static bool GetShowTrackToast()
@@ -151,6 +164,21 @@ namespace iTunes.SMTC
         private static void SetEnableAMPreviewController(bool value)
         {
             LocalSettings.Values[KEY_ENABLEAMPREVIEWCTRLR] = value;
+        }
+
+        private static bool GetEnableExternalSmtcSessions()
+        {
+            if (LocalSettings.Values.TryGetValue(KEY_ENABLEEXTERNALSMTC, out object value))
+            {
+                return (bool)value;
+            }
+
+            return true;
+        }
+
+        private static void SetEnableExternalSmtcSessions(bool value)
+        {
+            LocalSettings.Values[KEY_ENABLEEXTERNALSMTC] = value;
         }
 #endif
     }

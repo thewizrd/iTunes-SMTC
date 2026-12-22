@@ -22,6 +22,7 @@ namespace iTunes.SMTC.Remote
         private readonly Dictionary<string, IRemoteMediaSession> _sessions = new(StringComparer.OrdinalIgnoreCase);
         private readonly ConcurrentDictionary<string, TextWriter> _sseClients = new();
         private string _activeSessionKey;
+        private string _pinnedSessionKey;
 
         public SystemVolumeService VolumeService { get; } = new();
 
@@ -58,6 +59,8 @@ namespace iTunes.SMTC.Remote
                 return;
             }
 
+            bool switchedToNewSession = false;
+
             lock (_lock)
             {
                 if (_sessions.TryGetValue(session.Key, out var existing))
@@ -73,10 +76,24 @@ namespace iTunes.SMTC.Remote
                 _sessions[session.Key] = session;
                 SubscribeSession(session);
 
-                if (_activeSessionKey == null || session.IsPlaying)
+                var prevActiveKey = _activeSessionKey;
+                if (_activeSessionKey == null || (_pinnedSessionKey == null && session.IsPlaying))
                 {
                     _activeSessionKey = session.Key;
                 }
+
+                var best = SelectBestSessionLocked();
+                _activeSessionKey = best?.Key;
+
+                switchedToNewSession = !string.Equals(prevActiveKey, _activeSessionKey, StringComparison.OrdinalIgnoreCase) &&
+                                       string.Equals(_activeSessionKey, session.Key, StringComparison.OrdinalIgnoreCase);
+            }
+
+            PublishSessionsChanged();
+
+            if (switchedToNewSession)
+            {
+                _ = PublishActiveSessionStateAsync(session);
             }
         }
 
@@ -98,6 +115,11 @@ namespace iTunes.SMTC.Remote
                     _sessions.Remove(key);
                 }
 
+                if (string.Equals(_pinnedSessionKey, key, StringComparison.OrdinalIgnoreCase))
+                {
+                    _pinnedSessionKey = null;
+                }
+
                 if (string.Equals(_activeSessionKey, key, StringComparison.OrdinalIgnoreCase))
                 {
                     wasActive = true;
@@ -105,6 +127,8 @@ namespace iTunes.SMTC.Remote
                     _activeSessionKey = nextActive?.Key;
                 }
             }
+
+            PublishSessionsChanged();
 
             if (wasActive)
             {
@@ -147,9 +171,11 @@ namespace iTunes.SMTC.Remote
                     return false;
                 }
 
+                _pinnedSessionKey = selected.Key;
                 _activeSessionKey = selected.Key;
             }
 
+            PublishSessionsChanged();
             _ = PublishActiveSessionStateAsync(selected);
             return true;
         }
@@ -242,6 +268,13 @@ namespace iTunes.SMTC.Remote
                 return null;
             }
 
+            // 0. Honor explicit user-selected session as long as it remains registered
+            if (_pinnedSessionKey != null &&
+                _sessions.TryGetValue(_pinnedSessionKey, out var pinned))
+            {
+                return pinned;
+            }
+
             // 1. Prefer the current active session if it is actively playing
             if (_activeSessionKey != null &&
                 _sessions.TryGetValue(_activeSessionKey, out var current) &&
@@ -306,6 +339,7 @@ namespace iTunes.SMTC.Remote
 
             IRemoteMediaSession fallbackSession = null;
             bool shouldPublish = false;
+            bool sessionsUpdated = false;
 
             lock (_lock)
             {
@@ -315,27 +349,44 @@ namespace iTunes.SMTC.Remote
                 }
 
                 bool isCurrentActive = string.Equals(_activeSessionKey, session.Key, StringComparison.OrdinalIgnoreCase);
+                bool hasPinned = _pinnedSessionKey != null && _sessions.ContainsKey(_pinnedSessionKey);
                 bool hasTrackOrPlaying = state?.IsPlaying == true || state?.TrackData != null;
 
                 if (hasTrackOrPlaying)
                 {
-                    // Promote to active if it started playing, or if no other session is currently playing
+                    // Promote to active if unpinned and it started playing, or if no other session is currently playing
                     bool currentActiveIsPlaying = _activeSessionKey != null &&
                         _sessions.TryGetValue(_activeSessionKey, out var cur) && cur.IsPlaying;
 
-                    if (isCurrentActive || state?.IsPlaying == true || !currentActiveIsPlaying)
+                    if (isCurrentActive)
+                    {
+                        shouldPublish = true;
+                        sessionsUpdated = true;
+                    }
+                    else if (!hasPinned && (state?.IsPlaying == true || !currentActiveIsPlaying))
                     {
                         _activeSessionKey = session.Key;
                         shouldPublish = true;
+                        sessionsUpdated = true;
+                    }
+                    else
+                    {
+                        // Background session changed active/playing status; refresh session list badges
+                        sessionsUpdated = true;
                     }
                 }
                 else if (isCurrentActive)
                 {
-                    // Active session stopped/closed: switch to another active session if one exists
-                    fallbackSession = _sessions.Values.FirstOrDefault(s =>
-                        !string.Equals(s.Key, session.Key, StringComparison.OrdinalIgnoreCase) && s.IsPlaying)
-                        ?? _sessions.Values.FirstOrDefault(s =>
-                        !string.Equals(s.Key, session.Key, StringComparison.OrdinalIgnoreCase) && s.IsActive);
+                    sessionsUpdated = true;
+
+                    if (!hasPinned)
+                    {
+                        // Active session stopped/closed: switch to another active session if one exists
+                        fallbackSession = _sessions.Values.FirstOrDefault(s =>
+                            !string.Equals(s.Key, session.Key, StringComparison.OrdinalIgnoreCase) && s.IsPlaying)
+                            ?? _sessions.Values.FirstOrDefault(s =>
+                            !string.Equals(s.Key, session.Key, StringComparison.OrdinalIgnoreCase) && s.IsActive);
+                    }
 
                     if (fallbackSession != null)
                     {
@@ -346,6 +397,15 @@ namespace iTunes.SMTC.Remote
                         shouldPublish = true;
                     }
                 }
+                else
+                {
+                    sessionsUpdated = true;
+                }
+            }
+
+            if (sessionsUpdated)
+            {
+                PublishSessionsChanged();
             }
 
             if (fallbackSession != null)
@@ -379,14 +439,17 @@ namespace iTunes.SMTC.Remote
                 }
 
                 isActiveSession = string.Equals(_activeSessionKey, session.Key, StringComparison.OrdinalIgnoreCase);
+                bool hasPinned = _pinnedSessionKey != null && _sessions.ContainsKey(_pinnedSessionKey);
 
-                if (!isActiveSession && state?.IsPlaying == true)
+                if (!isActiveSession && !hasPinned && state?.IsPlaying == true)
                 {
                     _activeSessionKey = session.Key;
                     switchedToThisSession = true;
                     isActiveSession = true;
                 }
             }
+
+            PublishSessionsChanged();
 
             if (switchedToThisSession)
             {
@@ -433,6 +496,16 @@ namespace iTunes.SMTC.Remote
                 var active = SelectBestSessionLocked();
                 return active != null && string.Equals(active.Key, sessionKey, StringComparison.OrdinalIgnoreCase);
             }
+        }
+
+        private void PublishSessionsChanged()
+        {
+            if (_sseClients.IsEmpty)
+            {
+                return;
+            }
+
+            PublishEvent(new EventMessage(EventType.SessionsChanged, GetSessions()));
         }
 
         private async Task PublishActiveSessionStateAsync(IRemoteMediaSession session)
@@ -506,6 +579,7 @@ namespace iTunes.SMTC.Remote
                 }
                 _sessions.Clear();
                 _activeSessionKey = null;
+                _pinnedSessionKey = null;
             }
 
             _sseClients.Clear();

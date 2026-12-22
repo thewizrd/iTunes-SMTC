@@ -7,6 +7,8 @@ namespace iTunes.SMTC
     public partial class SettingsUi
     {
         private readonly Dictionary<string, BaseController> ControllerRegistry = [];
+        private readonly object _remoteServerSyncLock = new();
+        private ExternalSmtcSessionWatcher _externalSmtcWatcher;
 
         private void InitializeControllers()
         {
@@ -22,6 +24,15 @@ namespace iTunes.SMTC
 
                 controller.EnableControllerIfAllowed();
             }
+
+            _externalSmtcWatcher = new ExternalSmtcSessionWatcher(RemoteMediaServer.Instance.SessionManager);
+            _externalSmtcWatcher.SessionsChanged += ExternalSmtcWatcher_SessionsChanged;
+            EnableExternalSmtcSessions(Settings.EnableExternalSmtcSessions);
+        }
+
+        private void ExternalSmtcWatcher_SessionsChanged(object sender, EventArgs e)
+        {
+            SyncRemoteServerState();
         }
 
         private void Controller_OnControllerInitialized(object sender, ControllerInitializedEventArgs e)
@@ -29,13 +40,7 @@ namespace iTunes.SMTC
             if (sender is IRemoteMediaSession remoteSession)
             {
                 RemoteMediaServer.Instance.SessionManager.RegisterSession(remoteSession);
-
-                if (!RemoteMediaServer.Instance.IsRunning)
-                {
-                    RemoteMediaServer.Instance.Start();
-                }
-
-                UpdateRemoteMenuItem();
+                SyncRemoteServerState();
             }
         }
 
@@ -44,18 +49,53 @@ namespace iTunes.SMTC
             if (sender is IRemoteMediaSession remoteSession)
             {
                 RemoteMediaServer.Instance.SessionManager.UnregisterSession(remoteSession.Key);
+                SyncRemoteServerState();
+            }
+        }
 
-                if (!RemoteMediaServer.Instance.SessionManager.HasRegisteredSessions)
+        private void SyncRemoteServerState()
+        {
+            lock (_remoteServerSyncLock)
+            {
+                if (RemoteMediaServer.Instance.SessionManager.HasRegisteredSessions)
+                {
+                    if (!RemoteMediaServer.Instance.IsRunning)
+                    {
+                        RemoteMediaServer.Instance.Start();
+                    }
+                }
+                else if (RemoteMediaServer.Instance.IsRunning)
                 {
                     RemoteMediaServer.Instance.Stop();
                 }
+            }
 
+            if (IsDisposed || !IsHandleCreated)
+            {
+                return;
+            }
+
+            if (InvokeRequired)
+            {
+                try
+                {
+                    BeginInvoke((Action)UpdateRemoteMenuItem);
+                }
+                catch { }
+            }
+            else
+            {
                 UpdateRemoteMenuItem();
             }
         }
 
         private void UpdateRemoteMenuItem()
         {
+            if (IsDisposed)
+            {
+                return;
+            }
+
             var isRunning = RemoteMediaServer.Instance.IsRunning;
             var serviceUri = RemoteMediaServer.Instance.ServiceUri;
 
@@ -76,6 +116,25 @@ namespace iTunes.SMTC
         {
             var controller = ControllerRegistry.GetValueOrDefault(controllerName);
             controller?.EnableController(enable);
+        }
+
+        private void EnableExternalSmtcSessions(bool enable)
+        {
+            if (_externalSmtcWatcher == null)
+            {
+                return;
+            }
+
+            if (enable)
+            {
+                _externalSmtcWatcher.Start();
+            }
+            else
+            {
+                _externalSmtcWatcher.Stop();
+            }
+
+            SyncRemoteServerState();
         }
     }
 }

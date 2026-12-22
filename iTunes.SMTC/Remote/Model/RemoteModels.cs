@@ -58,7 +58,8 @@ namespace iTunes.SMTC.Remote.Model
         PlayerStateChanged,
         ArtworkChanged,
         VolumeChanged,
-        PlaybackPositionChanged
+        PlaybackPositionChanged,
+        SessionsChanged
     }
 
     public sealed class SessionInfo

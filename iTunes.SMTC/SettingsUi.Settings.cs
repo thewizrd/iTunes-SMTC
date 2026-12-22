@@ -29,6 +29,8 @@ namespace iTunes.SMTC
             iTunesSwitch.CheckedChanged += iTunesSwitch_CheckedChanged;
             AppleMusicSwitch.Checked = Settings.EnableAppleMusicController;
             AppleMusicSwitch.CheckedChanged += AppleMusicSwitch_CheckedChanged;
+            ExternalSmtcSwitch.Checked = Settings.EnableExternalSmtcSessions;
+            ExternalSmtcSwitch.CheckedChanged += ExternalSmtcSwitch_CheckedChanged;
         }
 
 #if UNPACKAGEDDEBUG || UNPACKAGEDRELEASE
@@ -102,6 +104,12 @@ namespace iTunes.SMTC
             var newValue = Settings.EnableAppleMusicController = !Settings.EnableAppleMusicController;
             var key = AppleMusicSwitch.Tag as string;
             EnableController(key, newValue);
+        }
+
+        private void ExternalSmtcSwitch_CheckedChanged(object sender, EventArgs e)
+        {
+            var newValue = Settings.EnableExternalSmtcSessions = ExternalSmtcSwitch.Checked;
+            EnableExternalSmtcSessions(newValue);
         }
     }
 }

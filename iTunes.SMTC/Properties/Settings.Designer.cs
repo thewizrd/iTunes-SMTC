@@ -82,5 +82,17 @@ namespace iTunes.SMTC.Properties {
                 this["EnableAMPreviewController"] = value;
             }
         }
+        
+        [global::System.Configuration.UserScopedSettingAttribute()]
+        [global::System.Diagnostics.DebuggerNonUserCodeAttribute()]
+        [global::System.Configuration.DefaultSettingValueAttribute("True")]
+        public bool EnableExternalSmtcSessions {
+            get {
+                return ((bool)(this["EnableExternalSmtcSessions"]));
+            }
+            set {
+                this["EnableExternalSmtcSessions"] = value;
+            }
+        }
     }
 }
