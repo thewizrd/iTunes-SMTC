@@ -5,6 +5,7 @@ using FlaUI.Core.Definitions;
 using FlaUI.UIA3;
 using iTunes.SMTC.AppleMusic.Model;
 using iTunes.SMTC.Logging;
+using iTunes.SMTC.Remote.Model;
 using iTunes.SMTC.Utils;
 using System.Diagnostics;
 using System.Runtime.InteropServices;
@@ -28,15 +29,6 @@ namespace iTunes.SMTC.AppleMusic
         private IntPtr _cachedTransportBarHwnd;
         private string _cachedTransportBarWindowName;
         private DateTime _flaUiBackoffUntil = DateTime.MinValue;
-
-        internal enum AppleMusicControlButtons
-        {
-            Shuffle,
-            SkipBack,
-            PlayPauseStop,
-            SkipForward,
-            Repeat
-        }
 
         private UIA3Automation GetOrCreateAutomation()
         {
@@ -564,7 +556,6 @@ namespace iTunes.SMTC.AppleMusic
                     info.IsRadio = true;
                 }
 
-                info.VolumeState = _currentVolume;
                 return info;
             }
             catch (InvalidComObjectException)
@@ -653,7 +644,6 @@ namespace iTunes.SMTC.AppleMusic
 
                 var prevTrack = _currentTrack;
                 var trackChanged = _currentTrack == null || !Equals(info.TrackData, _currentTrack);
-                var volumeChanged = !Equals(info.VolumeState, _currentVolume);
 
                 if (trackChanged)
                 {
@@ -670,8 +660,14 @@ namespace iTunes.SMTC.AppleMusic
                         updater.MusicProperties.AlbumTitle = info.TrackData.Album;
                         _metadataEmpty = false;
 
+                        // Populate artwork synchronously from NPSM stream if available so TrackChanged carries it immediately
+                        if (info.TrackData.Artwork == null && UseMediaSession && MediaPlaybackSource != null)
+                        {
+                            info.TrackData.Artwork = ReadStreamBytes(MediaPlaybackSource.GetThumbnailStream());
+                        }
+
                         // Update artwork
-                        if (info.TrackData.Artwork is byte[] buf)
+                        if (info.TrackData.Artwork is byte[] buf && buf.Length > 0)
                         {
                             ResetArtworkToken();
                             var token = artworkCts.Token;
@@ -691,68 +687,11 @@ namespace iTunes.SMTC.AppleMusic
 
                                     updater.Thumbnail = await CreateThumbnailFromBytesAsync(bytes);
                                     updater.Update();
-
-                                    if (token.IsCancellationRequested) return;
-
-                                    if (ArtworkChanged?.HasListeners() == true)
-                                    {
-                                        ArtworkChanged?.Invoke(this, new ArtworkModel { Artwork = bytes });
-                                    }
                                 }
                                 catch (Exception ex)
                                 {
                                     Logger.Error(TAG, ex, "Error updating artwork from buffer");
                                     try { await SaveArtworkBytes(null); } catch { }
-                                }
-                                finally
-                                {
-                                    artworkTask.TrySetResult(true);
-                                }
-                            });
-
-                            if (!enqueued) artworkTask.TrySetResult(true);
-                        }
-                        else if (UseMediaSession && MediaPlaybackSource != null)
-                        {
-                            ResetArtworkToken();
-                            var token = artworkCts.Token;
-
-                            var artworkTask = new TaskCompletionSource<bool>(TaskCreationOptions.RunContinuationsAsynchronously);
-                            _currentArtworkSaveOperation = artworkTask.Task;
-
-                            var source = MediaPlaybackSource;
-                            var enqueued = ArtworkDispatcher.TryEnqueue(async () =>
-                            {
-                                try
-                                {
-                                    if (token.IsCancellationRequested) return;
-
-                                    using var stream = source?.GetThumbnailStream();
-                                    var bytes = await SaveArtwork(stream);
-
-                                    if (token.IsCancellationRequested) return;
-
-                                    if (bytes != null && bytes.Length > 0)
-                                    {
-                                        updater.Thumbnail = await CreateThumbnailFromBytesAsync(bytes);
-                                        updater.Update();
-
-                                        if (info.TrackData != null)
-                                        {
-                                            info.TrackData.Artwork = bytes;
-                                        }
-
-                                        if (token.IsCancellationRequested) return;
-
-                                        if (ArtworkChanged?.HasListeners() == true)
-                                        {
-                                            ArtworkChanged?.Invoke(this, new ArtworkModel { Artwork = bytes });
-                                        }
-                                    }
-                                }
-                                catch (Exception ex)
-                                {
-                                    Logger.Error(TAG, ex, "Error updating artwork from media session");
                                 }
                                 finally
                                 {
@@ -879,13 +818,6 @@ namespace iTunes.SMTC.AppleMusic
                         PlayerStateChanged?.Invoke(this, info.ToPlayerStateModel(false));
                     }
                 }
-                else if (volumeChanged)
-                {
-                    if (VolumeStateChanged?.HasListeners() == true)
-                    {
-                        VolumeStateChanged?.Invoke(this, info.VolumeState);
-                    }
-                }
 
                 _isPlaying = info.IsPlaying;
             }
@@ -923,7 +855,6 @@ namespace iTunes.SMTC.AppleMusic
             if (info != null)
             {
                 var extrasChanged = (_systemMediaTransportControls.ShuffleEnabled != info.ShuffleEnabled) || (_systemMediaTransportControls.AutoRepeatMode != info.RepeatMode);
-                var volumeChanged = !Equals(info.VolumeState, _currentVolume);
 
                 _systemMediaTransportControls.ShuffleEnabled = info.ShuffleEnabled;
                 _systemMediaTransportControls.AutoRepeatMode = info.RepeatMode;
@@ -945,14 +876,6 @@ namespace iTunes.SMTC.AppleMusic
                         PlayerStateChanged?.Invoke(this, info.ToPlayerStateModel(false));
                     }
                 }
-
-                if (volumeChanged)
-                {
-                    if (VolumeStateChanged?.HasListeners() == true)
-                    {
-                        VolumeStateChanged?.Invoke(this, info.VolumeState);
-                    }
-                }
             }
             else
             {
@@ -969,7 +892,7 @@ namespace iTunes.SMTC.AppleMusic
             }
         }
 
-        private void SendAMPlayerCommand(AppleMusicControlButtons button)
+        private void SendAMPlayerCommand(RemoteControlCommand button)
         {
             if (!Monitor.TryEnter(_flaUiLock, 1500))
             {
@@ -1003,7 +926,7 @@ namespace iTunes.SMTC.AppleMusic
 
                     switch (button)
                     {
-                        case AppleMusicControlButtons.Shuffle:
+                        case RemoteControlCommand.Shuffle:
                             var shuffleBtn = searchRoot
                                 .FindFirstDescendant(cf => cf.ByAutomationId("ShuffleButton"))
                                 ?.AsToggleButton();
@@ -1012,25 +935,25 @@ namespace iTunes.SMTC.AppleMusic
                             // Update button state
                             _systemMediaTransportControls.ShuffleEnabled = shuffleBtn != null && shuffleBtn.IsAvailable && shuffleBtn.IsEnabled && shuffleBtn.ToggleState == FlaUI.Core.Definitions.ToggleState.On;
                             break;
-                        case AppleMusicControlButtons.SkipBack:
+                        case RemoteControlCommand.SkipBack:
                             searchRoot
                                 .FindFirstDescendant(cf => cf.ByAutomationId("TransportControl_SkipBack"))
                                 ?.AsButton()
                                 ?.Click();
                             break;
-                        case AppleMusicControlButtons.PlayPauseStop:
+                        case RemoteControlCommand.PlayPauseStop:
                             searchRoot
                                 .FindFirstDescendant(cf => cf.ByAutomationId("TransportControl_PlayPauseStop"))
                                 ?.AsButton()
                                 ?.Click();
                             break;
-                        case AppleMusicControlButtons.SkipForward:
+                        case RemoteControlCommand.SkipForward:
                             searchRoot
                                 .FindFirstDescendant(cf => cf.ByAutomationId("TransportControl_SkipForward"))
                                 ?.AsButton()
                                 ?.Click();
                             break;
-                        case AppleMusicControlButtons.Repeat:
+                        case RemoteControlCommand.Repeat:
                             var repeatBtn = searchRoot
                                 .FindFirstDescendant(cf => cf.ByAutomationId("RepeatButton"))
                                 ?.AsButton();

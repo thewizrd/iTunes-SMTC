@@ -73,6 +73,8 @@ namespace iTunes.SMTC
                 }
                 ControllerRegistry.Clear();
 
+                Remote.RemoteMediaServer.Instance.Dispose();
+
                 components?.Dispose();
             }
 

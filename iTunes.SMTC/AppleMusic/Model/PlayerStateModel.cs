@@ -1,46 +1,7 @@
-﻿using Newtonsoft.Json;
-using Newtonsoft.Json.Converters;
-using Windows.Media;
+﻿using iTunes.SMTC.Remote.Model;
 
 namespace iTunes.SMTC.AppleMusic.Model
 {
-    public class PlayerStateModel
-    {
-        public bool IsPlaying { get; set; }
-        [JsonConverter(typeof(StringEnumConverter))]
-        public PlayPauseStopButtonState PlayPauseStopButtonState { get; set; } = PlayPauseStopButtonState.Unknown;
-        [JsonConverter(typeof(StringEnumConverter))]
-        public MediaPlaybackAutoRepeatMode RepeatMode { get; set; } = MediaPlaybackAutoRepeatMode.None;
-        public bool ShuffleEnabled { get; set; }
-        public bool SkipBackEnabled { get; set; }
-        public bool SkipForwardEnabled { get; set; }
-        public bool SeekEnabled { get; set; }
-
-        public byte[] Artwork { get; set; }
-        public TrackModel TrackData { get; set; }
-
-        public bool IsRadio { get; set; }
-
-        public VolumeState VolumeState { get; set; }
-    }
-
-    public class TrackModel
-    {
-        public string Name { get; set; }
-        public string Artist { get; set; }
-        public string Album { get; set; }
-
-        /// <summary>
-        /// Duration of track in seconds
-        /// </summary>
-        public int Duration { get; set; }
-
-        /// <summary>
-        /// Current progress on track in seconds
-        /// </summary>
-        public int Progress { get; set; }
-    }
-
     public static class PlayerStateModelExtensions
     {
         public static PlayerStateModel ToPlayerStateModel(this AMPlayerInfo playerInfo, bool includeArtwork = false)
@@ -51,6 +12,7 @@ namespace iTunes.SMTC.AppleMusic.Model
 
                 return new PlayerStateModel()
                 {
+                    SessionId = "AMPreview",
                     IsPlaying = playerInfo.IsPlaying,
                     PlayPauseStopButtonState = playerInfo.PlayPauseStopButtonState,
                     ShuffleEnabled = playerInfo.ShuffleEnabled,
@@ -75,10 +37,12 @@ namespace iTunes.SMTC.AppleMusic.Model
             {
                 return new PlayerStateModel()
                 {
+                    SessionId = "AMPreview",
                     IsPlaying = false
                 };
             }
         }
+
         public static PlayerStateModel ToPlayerStateModel(this NPSMInfo playerInfo, bool includeArtwork = false)
         {
             if (playerInfo.TrackData != null)
@@ -87,6 +51,7 @@ namespace iTunes.SMTC.AppleMusic.Model
 
                 return new PlayerStateModel()
                 {
+                    SessionId = "AMPreview",
                     IsPlaying = playerInfo.IsPlaying,
                     PlayPauseStopButtonState = playerInfo.IsPlaying ? PlayPauseStopButtonState.Pause : PlayPauseStopButtonState.Play,
                     ShuffleEnabled = playerInfo.ShuffleEnabled,
@@ -94,6 +59,7 @@ namespace iTunes.SMTC.AppleMusic.Model
                     SkipBackEnabled = playerInfo.IsPreviousEnabled,
                     SkipForwardEnabled = playerInfo.IsNextEnabled,
                     SeekEnabled = playerInfo.SeekEnabled,
+                    IsRadio = playerInfo.IsRadio,
                     TrackData = new TrackModel()
                     {
                         Name = playerInfo.TrackData?.Name,
@@ -102,13 +68,15 @@ namespace iTunes.SMTC.AppleMusic.Model
                         Progress = playerInfo.TrackProgress,
                         Duration = playerInfo.TrackData?.Duration ?? 0,
                     },
-                    Artwork = artwork
+                    Artwork = artwork,
+                    VolumeState = playerInfo.VolumeState
                 };
             }
             else
             {
                 return new PlayerStateModel()
                 {
+                    SessionId = "AMPreview",
                     IsPlaying = false
                 };
             }

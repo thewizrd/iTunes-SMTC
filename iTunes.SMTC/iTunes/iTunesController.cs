@@ -14,7 +14,7 @@ using Timer = System.Timers.Timer;
 
 namespace iTunes.SMTC.iTunes
 {
-    public class iTunesController : BaseController
+    public partial class iTunesController : BaseController
     {
         private const string TAG = nameof(iTunesController);
 
@@ -127,10 +127,15 @@ namespace iTunes.SMTC.iTunes
             catch { }
         }
 
-        private void QueueFallbackArtwork(TrackMetadata track)
+        private void QueueFallbackArtwork(TrackMetadata track, bool deferTrackChanged = false)
         {
             if (track == null || track.IsInLibrary || _fallbackArtworkAttempted || _isStopped)
             {
+                if (deferTrackChanged)
+                {
+                    var fallbackSnapshot = UpdateRemoteStateSnapshot(track, _isPlaying, null, updateArtwork: true);
+                    NotifyTrackChanged(fallbackSnapshot);
+                }
                 return;
             }
 
@@ -153,6 +158,7 @@ namespace iTunes.SMTC.iTunes
             var duration = track.Duration;
             var trackNumber = track.TrackNumber;
             var previousTrackBytes = _lastFlaUiArtworkBytes;
+            int trackChangedSent = deferTrackChanged ? 0 : 1;
 
             void ApplyIfStillCurrent(byte[] capturedBytes)
             {
@@ -175,11 +181,66 @@ namespace iTunes.SMTC.iTunes
                         SaveArtworkBytes(capturedBytes);
                         _hasArtwork = true;
                         UpdateSMTCDisplay(_currentTrack, capturedBytes);
+
+                        if (Interlocked.Exchange(ref trackChangedSent, 1) == 0)
+                        {
+                            // Send TrackChange once with the fetched artwork attached so Android doesn't flash placeholder art
+                            var snapshot = UpdateRemoteStateSnapshot(_currentTrack, _isPlaying, capturedBytes, updateArtwork: true);
+                            NotifyTrackChanged(snapshot);
+                        }
+                        else
+                        {
+                            UpdateRemoteArtwork(capturedBytes);
+                        }
                     }
                     catch (Exception ex)
                     {
                         Logger.Debug(TAG, ex, "Error applying fallback iTunes artwork");
                     }
+                });
+            }
+
+            void EmitDeferredTrackChangedIfPending()
+            {
+                if (Interlocked.Exchange(ref trackChangedSent, 1) != 0)
+                {
+                    return;
+                }
+
+                iTunesDispatcher.TryEnqueue(() =>
+                {
+                    try
+                    {
+                        if (token.IsCancellationRequested || _isStopped || _currentTrack == null)
+                        {
+                            return;
+                        }
+
+                        if (!string.Equals(_currentTrack.Name, name, StringComparison.Ordinal) ||
+                            !string.Equals(_currentTrack.Artist, artist, StringComparison.Ordinal) ||
+                            !string.Equals(_currentTrack.Album, album, StringComparison.Ordinal))
+                        {
+                            return;
+                        }
+
+                        var snapshot = UpdateRemoteStateSnapshot(_currentTrack, _isPlaying, _hasArtwork ? _currentArtworkBytes : null, updateArtwork: false);
+                        NotifyTrackChanged(snapshot);
+                    }
+                    catch { }
+                });
+            }
+
+            // Ensure remote clients receive TrackChange within 700ms even if lookup is slow or falls back to FlaUI
+            if (deferTrackChanged)
+            {
+                _ = Task.Run(async () =>
+                {
+                    try
+                    {
+                        await Task.Delay(700, token);
+                        EmitDeferredTrackChangedIfPending();
+                    }
+                    catch (OperationCanceledException) { }
                 });
             }
 
@@ -241,6 +302,9 @@ namespace iTunes.SMTC.iTunes
                         _lastFlaUiArtworkBytes = bytes;
                         ApplyIfStillCurrent(bytes);
                     }
+
+                    // If no artwork was found at all, ensure deferred TrackChanged is still sent
+                    EmitDeferredTrackChangedIfPending();
                 }
                 catch (OperationCanceledException)
                 {
@@ -249,6 +313,7 @@ namespace iTunes.SMTC.iTunes
                 catch (Exception ex)
                 {
                     Logger.Debug(TAG, ex, "Error in fallback iTunes artwork retrieval");
+                    EmitDeferredTrackChangedIfPending();
                 }
             });
         }
@@ -379,6 +444,7 @@ namespace iTunes.SMTC.iTunes
 
                                 if (currentTrack == null)
                                 {
+                                    var hadTrack = !_metadataEmpty || _currentTrack != null;
                                     _isPlaying = false;
                                     _hasArtwork = false;
                                     _fallbackArtworkAttempted = false;
@@ -390,6 +456,7 @@ namespace iTunes.SMTC.iTunes
                                         UpdateSMTCDisplay(null, null);
                                     }
                                     SetCurrentTrack(null);
+                                    ClearRemoteStateSnapshot(notify: hadTrack);
                                 }
                                 else if (!IsSameTrack(_currentTrack, currentTrack))
                                 {
@@ -405,13 +472,17 @@ namespace iTunes.SMTC.iTunes
                                     }
                                     SetCurrentTrack(currentTrack);
 
-                                    if (!_hasArtwork)
+                                    var remoteArtwork = _hasArtwork ? artworkBytes : null;
+                                    var snapshot = UpdateRemoteStateSnapshot(currentTrack, isPlaying, remoteArtwork, updateArtwork: true);
+
+                                    if (!_hasArtwork && !currentTrack.IsInLibrary)
                                     {
-                                        QueueFallbackArtwork(currentTrack);
+                                        QueueFallbackArtwork(currentTrack, deferTrackChanged: true);
                                     }
                                     else
                                     {
                                         CancelFallbackArtwork();
+                                        NotifyTrackChanged(snapshot);
                                     }
                                 }
                                 else if (!_hasArtwork && _artworkRetryCount < 5 && currentTrack.Artwork != null)
@@ -424,6 +495,7 @@ namespace iTunes.SMTC.iTunes
                                         _isPlaying = isPlaying;
                                         UpdateSMTCDisplay(currentTrack, artworkBytes);
                                         SetCurrentTrack(currentTrack);
+                                        UpdateRemoteArtwork(artworkBytes);
                                     }
                                     else
                                     {
@@ -435,11 +507,15 @@ namespace iTunes.SMTC.iTunes
                                     _isPlaying = isPlaying;
                                     UpdateSMTCPlaybackState(currentTrack);
                                     currentTrack.Dispose();
+
+                                    var snapshot = UpdateRemoteStateSnapshot(_currentTrack, isPlaying);
+                                    NotifyPlayerStateChanged(snapshot);
                                 }
                                 else
                                 {
                                     // Same track and state; keep existing TrackMetadata and release duplicate COM artwork
                                     currentTrack.Dispose();
+                                    CheckAndNotifyPlaylistModeChanges();
                                 }
 
                                 if (_isPlaying && _timelineTimer?.IsRunning != true)
@@ -704,6 +780,10 @@ namespace iTunes.SMTC.iTunes
                         {
                             currentPlaylist.Shuffle = args.RequestedShuffleEnabled;
                             sender.ShuffleEnabled = args.RequestedShuffleEnabled;
+                            _lastShuffleEnabled = args.RequestedShuffleEnabled;
+
+                            var snapshot = UpdateRemoteStateSnapshot(_currentTrack, _isPlaying);
+                            NotifyPlayerStateChanged(snapshot);
                         }
                         else
                         {
@@ -744,6 +824,10 @@ namespace iTunes.SMTC.iTunes
                             }
 
                             sender.AutoRepeatMode = args.RequestedAutoRepeatMode;
+                            _lastRepeatMode = args.RequestedAutoRepeatMode;
+
+                            var snapshot = UpdateRemoteStateSnapshot(_currentTrack, _isPlaying);
+                            NotifyPlayerStateChanged(snapshot);
                         }
                         else
                         {
@@ -766,7 +850,9 @@ namespace iTunes.SMTC.iTunes
                 {
                     if (_iTunesApp != null)
                     {
-                        _iTunesApp.PlayerPosition = (int)args.RequestedPlaybackPosition.TotalSeconds;
+                        var pos = (int)args.RequestedPlaybackPosition.TotalSeconds;
+                        _iTunesApp.PlayerPosition = pos;
+                        UpdateRemotePlaybackPosition(pos, notify: true);
                     }
                 }
                 catch (Exception ex)
@@ -879,6 +965,7 @@ namespace iTunes.SMTC.iTunes
                 _artworkRetryCount = 0;
                 _lastFlaUiArtworkBytes = null;
                 CancelFallbackArtwork();
+                ClearRemoteStateSnapshot(notify: wasAlive);
 
                 try
                 {
@@ -947,13 +1034,17 @@ namespace iTunes.SMTC.iTunes
 
                     SetCurrentTrack(currentTrack);
 
-                    if (currentTrack != null && !_hasArtwork)
+                    var remoteArtwork = _hasArtwork ? artworkBytes : null;
+                    var snapshot = UpdateRemoteStateSnapshot(currentTrack, _isPlaying, remoteArtwork, updateArtwork: true);
+
+                    if (currentTrack != null && !_hasArtwork && !currentTrack.IsInLibrary)
                     {
-                        QueueFallbackArtwork(currentTrack);
+                        QueueFallbackArtwork(currentTrack, deferTrackChanged: true);
                     }
                     else
                     {
                         CancelFallbackArtwork();
+                        NotifyTrackChanged(snapshot);
                     }
 
                     if (_isPlaying)
@@ -994,13 +1085,17 @@ namespace iTunes.SMTC.iTunes
                         UpdateSMTCDisplay(track, artworkBytes);
                         SetCurrentTrack(track);
 
-                        if (track != null && !_hasArtwork)
+                        var remoteArtwork = _hasArtwork ? artworkBytes : null;
+                        var snapshot = UpdateRemoteStateSnapshot(track, isPlaying, remoteArtwork, updateArtwork: true);
+
+                        if (track != null && !_hasArtwork && !track.IsInLibrary)
                         {
-                            QueueFallbackArtwork(track);
+                            QueueFallbackArtwork(track, deferTrackChanged: true);
                         }
                         else
                         {
                             CancelFallbackArtwork();
+                            NotifyTrackChanged(snapshot);
                         }
                     }
                     else if (_isPlaying != isPlaying)
@@ -1008,6 +1103,9 @@ namespace iTunes.SMTC.iTunes
                         _isPlaying = isPlaying;
                         UpdateSMTCPlaybackState(track);
                         track?.Dispose();
+
+                        var snapshot = UpdateRemoteStateSnapshot(_currentTrack, isPlaying);
+                        NotifyPlayerStateChanged(snapshot);
                     }
                     else
                     {
@@ -1047,13 +1145,17 @@ namespace iTunes.SMTC.iTunes
                         UpdateSMTCDisplay(track, artworkBytes);
                         SetCurrentTrack(track);
 
-                        if (track != null && !_hasArtwork)
+                        var remoteArtwork = _hasArtwork ? artworkBytes : null;
+                        var snapshot = UpdateRemoteStateSnapshot(track, isPlaying, remoteArtwork, updateArtwork: true);
+
+                        if (track != null && !_hasArtwork && !track.IsInLibrary)
                         {
-                            QueueFallbackArtwork(track);
+                            QueueFallbackArtwork(track, deferTrackChanged: true);
                         }
                         else
                         {
                             CancelFallbackArtwork();
+                            NotifyTrackChanged(snapshot);
                         }
 
                         if (Settings.ShowTrackToast)
@@ -1071,12 +1173,16 @@ namespace iTunes.SMTC.iTunes
                         }
                         UpdateSMTCDisplay(track, artworkBytes);
                         SetCurrentTrack(track);
+                        UpdateRemoteArtwork(artworkBytes);
                     }
                     else if (_isPlaying != isPlaying)
                     {
                         _isPlaying = isPlaying;
                         UpdateSMTCPlaybackState(track);
                         track?.Dispose();
+
+                        var snapshot = UpdateRemoteStateSnapshot(_currentTrack, isPlaying);
+                        NotifyPlayerStateChanged(snapshot);
 
                         if (Settings.ShowTrackToast)
                         {
@@ -1126,13 +1232,17 @@ namespace iTunes.SMTC.iTunes
                     UpdateSMTCDisplay(currentTrack, artworkBytes);
                     SetCurrentTrack(currentTrack);
 
-                    if (currentTrack != null && !_hasArtwork)
+                    var remoteArtwork = _hasArtwork ? artworkBytes : null;
+                    var snapshot = UpdateRemoteStateSnapshot(currentTrack, _isPlaying, remoteArtwork, updateArtwork: true);
+
+                    if (currentTrack != null && !_hasArtwork && !currentTrack.IsInLibrary)
                     {
-                        QueueFallbackArtwork(currentTrack);
+                        QueueFallbackArtwork(currentTrack, deferTrackChanged: true);
                     }
                     else
                     {
                         CancelFallbackArtwork();
+                        NotifyTrackChanged(snapshot);
                     }
                 }
                 catch (Exception ex)
@@ -1291,9 +1401,14 @@ namespace iTunes.SMTC.iTunes
 
             if (currentTrack != null && _iTunesApp != null)
             {
+                var pos = Math.Max(0, _iTunesApp.PlayerPosition);
+                var prevPos = _lastPlayerPosition;
+                bool jumped = prevPos >= 0 && Math.Abs(pos - prevPos) > 3;
+                UpdateRemotePlaybackPosition(pos, notify: jumped);
+
                 timelineProperties.StartTime = TimeSpan.FromSeconds(currentTrack.StartTime);
                 timelineProperties.EndTime = TimeSpan.FromSeconds(currentTrack.EndTime);
-                timelineProperties.Position = TimeSpan.FromSeconds(_iTunesApp.PlayerPosition);
+                timelineProperties.Position = TimeSpan.FromSeconds(pos);
 
                 timelineProperties.MinSeekTime = TimeSpan.FromSeconds(currentTrack.StartTime);
                 timelineProperties.MaxSeekTime = TimeSpan.FromSeconds(currentTrack.EndTime);

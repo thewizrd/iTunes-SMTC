@@ -1,7 +1,6 @@
 ﻿using iTunes.SMTC.AppleMusic;
 using iTunes.SMTC.iTunes;
-using iTunes.SMTC.Utils;
-using System.Linq;
+using iTunes.SMTC.Remote;
 
 namespace iTunes.SMTC
 {
@@ -27,29 +26,48 @@ namespace iTunes.SMTC
 
         private void Controller_OnControllerInitialized(object sender, ControllerInitializedEventArgs e)
         {
-            if (e is AMControllerInitializedEventArgs amArgs)
+            if (sender is IRemoteMediaSession remoteSession)
             {
-                var serviceUri = amArgs.ServiceUri;
+                RemoteMediaServer.Instance.SessionManager.RegisterSession(remoteSession);
 
-                TaskbarIconCtxMenu.Items.OfType<ToolStripItem>()
-                    .Where(it => Equals(it.Tag, e.Key))
-                    .ForEach(it => it.Visible = true);
-
-                if (serviceUri != null)
+                if (!RemoteMediaServer.Instance.IsRunning)
                 {
-                    AMRemoteMenuItem.Text = $"AM Remote – {serviceUri.Host}:{serviceUri.Port:0000}";
+                    RemoteMediaServer.Instance.Start();
                 }
+
+                UpdateRemoteMenuItem();
             }
         }
 
         private void Controller_OnControllerDestroyed(object sender, ControllerDestroyedEventArgs e)
         {
-            if (e.Key == "AMPreview")
+            if (sender is IRemoteMediaSession remoteSession)
             {
-                TaskbarIconCtxMenu.Items.OfType<ToolStripItem>()
-                    .Where(it => Equals(it.Tag, e.Key))
-                    .ForEach(it => it.Visible = false);
+                RemoteMediaServer.Instance.SessionManager.UnregisterSession(remoteSession.Key);
 
+                if (!RemoteMediaServer.Instance.SessionManager.HasRegisteredSessions)
+                {
+                    RemoteMediaServer.Instance.Stop();
+                }
+
+                UpdateRemoteMenuItem();
+            }
+        }
+
+        private void UpdateRemoteMenuItem()
+        {
+            var isRunning = RemoteMediaServer.Instance.IsRunning;
+            var serviceUri = RemoteMediaServer.Instance.ServiceUri;
+
+            AMRemoteMenuItem.Visible = isRunning;
+            AMRemoteSeparator.Visible = isRunning;
+
+            if (isRunning && serviceUri != null)
+            {
+                AMRemoteMenuItem.Text = $"Remote – {serviceUri.Host}:{serviceUri.Port:0000}";
+            }
+            else
+            {
                 AMRemoteMenuItem.Text = null;
             }
         }

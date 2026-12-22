@@ -1,5 +1,7 @@
 ﻿using iTunes.SMTC.AppleMusic.Model;
 using iTunes.SMTC.Logging;
+using iTunes.SMTC.Remote;
+using iTunes.SMTC.Remote.Model;
 using iTunes.SMTC.Utils;
 using Microsoft.Toolkit.Uwp.Notifications;
 using System.Diagnostics;
@@ -11,14 +13,13 @@ using Timer = System.Timers.Timer;
 
 namespace iTunes.SMTC.AppleMusic
 {
-    public partial class AppleMusicController : BaseController
+    public partial class AppleMusicController : BaseController, IRemoteMediaSession
     {
         private const string TAG = nameof(AppleMusicController);
 
         private bool _isPlaying = false;
-        private bool _metadataEmpty = false;
+        private bool _metadataEmpty = true;
         private TrackMetadata _currentTrack;
-        private VolumeState _currentVolume;
 
         private readonly DispatcherQueueController ArtworkDispatcherCtrl;
         private readonly DispatcherQueue ArtworkDispatcher;
@@ -28,7 +29,10 @@ namespace iTunes.SMTC.AppleMusic
         private int _isUpdatingStatus = 0;
 
         public override string Key => "AMPreview";
+        public string DisplayName => "Apple Music";
         public override bool IsEnabled => Settings.EnableAppleMusicController;
+        public bool IsActive => IsInitialized && (_isPlaying || !_metadataEmpty || _currentTrack != null);
+        public bool IsPlaying => _isPlaying;
 
         private Uri _artworkUri;
         private string _artworkDirectory;
@@ -49,7 +53,6 @@ namespace iTunes.SMTC.AppleMusic
         public override void Initialize()
         {
             InitializeAMController();
-            StartRemoteServer();
             base.Initialize();
         }
 
@@ -57,13 +60,12 @@ namespace iTunes.SMTC.AppleMusic
         {
             _isControllerStopped = true;
             _statusTimer?.Stop();
-            StopRemoteServer();
             StopNPSMService();
-            StopNAudioService();
             StopFlaUI();
 
             _isPlaying = false;
             _metadataEmpty = true;
+            _currentTrack = null;
 
             if (_systemMediaTransportControls != null)
             {
@@ -71,15 +73,6 @@ namespace iTunes.SMTC.AppleMusic
             }
 
             base.Destroy();
-        }
-
-        protected override void OnControllerInitialized(ControllerInitializedEventArgs e)
-        {
-            base.OnControllerInitialized(new AMControllerInitializedEventArgs()
-            {
-                Key = e.Key,
-                ServiceUri = AMRemoteServer.Instance?.ServiceUri,
-            });
         }
 
         private void InitializeAMController()
@@ -156,7 +149,6 @@ namespace iTunes.SMTC.AppleMusic
             };
 
             StartNPSMService();
-            StartNAudioService();
 
             if (!_isControllerStopped && !_statusTimer.Enabled)
             {
@@ -204,7 +196,7 @@ namespace iTunes.SMTC.AppleMusic
 
         public override void OnSystemControlsAutoRepeatModeChangeRequested(SystemMediaTransportControls sender, AutoRepeatModeChangeRequestedEventArgs args)
         {
-            SendMediaCommand(AppleMusicControlButtons.Repeat);
+            SendMediaCommand(RemoteControlCommand.Repeat);
         }
 
         public override void OnSystemControlsButtonPressed(SystemMediaTransportControls sender, SystemMediaTransportControlsButtonPressedEventArgs args)
@@ -214,13 +206,13 @@ namespace iTunes.SMTC.AppleMusic
                 case SystemMediaTransportControlsButton.Play:
                 case SystemMediaTransportControlsButton.Pause:
                 case SystemMediaTransportControlsButton.Stop:
-                    SendMediaCommand(AppleMusicControlButtons.PlayPauseStop);
+                    SendMediaCommand(RemoteControlCommand.PlayPauseStop);
                     break;
                 case SystemMediaTransportControlsButton.Next:
-                    SendMediaCommand(AppleMusicControlButtons.SkipForward);
+                    SendMediaCommand(RemoteControlCommand.SkipForward);
                     break;
                 case SystemMediaTransportControlsButton.Previous:
-                    SendMediaCommand(AppleMusicControlButtons.SkipBack);
+                    SendMediaCommand(RemoteControlCommand.SkipBack);
                     break;
             }
         }
@@ -234,16 +226,24 @@ namespace iTunes.SMTC.AppleMusic
 
         public override void OnSystemControlsShuffleEnabledChangeRequested(SystemMediaTransportControls sender, ShuffleEnabledChangeRequestedEventArgs args)
         {
-            SendMediaCommand(AppleMusicControlButtons.Shuffle);
+            SendMediaCommand(RemoteControlCommand.Shuffle);
         }
 
-        internal void SendMediaCommand(AppleMusicControlButtons command)
+        public Task<PlayerStateModel> GetPlayerStateAsync(bool includeArtwork = false) => GetPlayerState(includeArtwork);
+
+        public Task<byte[]> GetArtworkAsync() => GetArtwork();
+
+        public void SendCommand(RemoteControlCommand command) => SendMediaCommand(command);
+
+        public void SetPlaybackPosition(double timeInSeconds) => UpdateAMPlayerPlaybackPosition(timeInSeconds);
+
+        internal void SendMediaCommand(RemoteControlCommand command)
         {
             try
             {
                 switch (command)
                 {
-                    case AppleMusicControlButtons.SkipBack:
+                    case RemoteControlCommand.SkipBack:
                         if (MediaPlaybackSource != null && _npsmInfo?.IsPreviousEnabled == true)
                         {
                             MediaPlaybackSource?.SendMediaPlaybackCommand(NPSMLib.MediaPlaybackCommands.Previous);
@@ -258,7 +258,7 @@ namespace iTunes.SMTC.AppleMusic
                             }
                         }
                         break;
-                    case AppleMusicControlButtons.PlayPauseStop:
+                    case RemoteControlCommand.PlayPauseStop:
                         if (MediaPlaybackSource != null && _npsmInfo?.IsPlayEnabled == true)
                         {
                             MediaPlaybackSource?.SendMediaPlaybackCommand(NPSMLib.MediaPlaybackCommands.Play);
@@ -276,7 +276,7 @@ namespace iTunes.SMTC.AppleMusic
                             SendAMPlayerCommand(command);
                         }
                         break;
-                    case AppleMusicControlButtons.SkipForward:
+                    case RemoteControlCommand.SkipForward:
                         if (MediaPlaybackSource != null && _npsmInfo?.IsNextEnabled == true)
                         {
                             MediaPlaybackSource?.SendMediaPlaybackCommand(NPSMLib.MediaPlaybackCommands.Next);
@@ -288,8 +288,8 @@ namespace iTunes.SMTC.AppleMusic
                         break;
                     // Apple Music Preview doesn't support changing repeat or shuffle mode as of now
                     // Fallback to FlaUI
-                    case AppleMusicControlButtons.Shuffle:
-                    case AppleMusicControlButtons.Repeat:
+                    case RemoteControlCommand.Shuffle:
+                    case RemoteControlCommand.Repeat:
                         SendAMPlayerCommand(command);
 
                         if (PlayerStateChanged?.HasListeners() == true)
@@ -453,6 +453,33 @@ namespace iTunes.SMTC.AppleMusic
                 }
             }
             catch { }
+        }
+
+        private static byte[] ReadStreamBytes(Stream stream)
+        {
+            if (stream == null)
+            {
+                return null;
+            }
+
+            using (stream)
+            {
+                try
+                {
+                    if (stream.CanSeek)
+                    {
+                        stream.Seek(0, SeekOrigin.Begin);
+                    }
+
+                    using var ms = new MemoryStream();
+                    stream.CopyTo(ms);
+                    return ms.Length > 0 ? ms.ToArray() : null;
+                }
+                catch
+                {
+                    return null;
+                }
+            }
         }
 
         private async Task<byte[]> SaveArtwork(Stream artworkStream)
@@ -629,7 +656,6 @@ namespace iTunes.SMTC.AppleMusic
                 _statusTimer?.Dispose();
 
                 _currentTrack = null;
-                _currentVolume = null;
             }
 
             base.Dispose(disposing);

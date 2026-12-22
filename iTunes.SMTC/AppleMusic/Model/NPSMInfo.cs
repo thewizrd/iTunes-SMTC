@@ -1,4 +1,5 @@
-﻿using Windows.Media;
+﻿using iTunes.SMTC.Remote.Model;
+using Windows.Media;
 
 namespace iTunes.SMTC.AppleMusic.Model
 {

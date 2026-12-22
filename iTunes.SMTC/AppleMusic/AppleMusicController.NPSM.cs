@@ -1,5 +1,6 @@
 ﻿using iTunes.SMTC.AppleMusic.Model;
 using iTunes.SMTC.Logging;
+using iTunes.SMTC.Remote.Model;
 using iTunes.SMTC.Utils;
 using NPSMLib;
 using Windows.Media;
@@ -167,9 +168,13 @@ namespace iTunes.SMTC.AppleMusic
             UpdatePlaybackInfo(source);
         }
 
-        private void UpdateMediaProperties(MediaPlaybackDataSource source)
+        private void UpdateMediaProperties(MediaPlaybackDataSource source, bool emitArtworkChangedEvent = true)
         {
             var mediaObjectInfo = source.GetMediaObjectInfo();
+            var prevTrackKey = _npsmInfo?.TrackData != null
+                ? $"{_npsmInfo.TrackData.Name}|{_npsmInfo.TrackData.Artist}|{_npsmInfo.TrackData.Album}"
+                : null;
+            var prevArtwork = _npsmInfo?.TrackData?.Artwork;
 
             if (_npsmInfo != null)
             {
@@ -207,67 +212,66 @@ namespace iTunes.SMTC.AppleMusic
                 updater.MusicProperties.Artist = _npsmInfo?.TrackData?.Artist;
                 updater.MusicProperties.AlbumTitle = _npsmInfo?.TrackData?.Album;
 
-                var thumbnailStream = source.GetThumbnailStream();
-                if (thumbnailStream != null)
+                var newTrackKey = $"{_npsmInfo.TrackData.Name}|{_npsmInfo.TrackData.Artist}|{_npsmInfo.TrackData.Album}";
+                bool isNewTrack = !string.Equals(prevTrackKey, newTrackKey, StringComparison.Ordinal);
+
+                // Read thumbnail bytes synchronously so TrackChanged includes the new artwork immediately (no placeholder flash)
+                var thumbnailBytes = ReadStreamBytes(source.GetThumbnailStream());
+
+                if (thumbnailBytes != null)
                 {
+                    bool artworkChanged = prevArtwork == null || !thumbnailBytes.AsSpan().SequenceEqual(prevArtwork);
+                    _npsmInfo.TrackData.Artwork = thumbnailBytes;
+
                     ResetArtworkToken();
                     var token = artworkCts.Token;
 
                     var artworkTask = new TaskCompletionSource<bool>(TaskCreationOptions.RunContinuationsAsynchronously);
                     _currentArtworkSaveOperation = artworkTask.Task;
 
-                    var npsmInfoSnapshot = _npsmInfo;
+                    var shouldEmitArtworkChanged = emitArtworkChangedEvent && artworkChanged && !isNewTrack;
                     var enqueued = ArtworkDispatcher.TryEnqueue(async () =>
                     {
-                        using (thumbnailStream)
+                        try
                         {
-                            try
+                            if (token.IsCancellationRequested) return;
+
+                            await SaveArtworkBytes(thumbnailBytes);
+
+                            if (token.IsCancellationRequested) return;
+
+                            var thumbnail = await CreateThumbnailFromBytesAsync(thumbnailBytes);
+
+                            if (token.IsCancellationRequested) return;
+
+                            updater.Thumbnail = thumbnail;
+                            updater.Update();
+
+                            if (token.IsCancellationRequested) return;
+
+                            if (shouldEmitArtworkChanged && ArtworkChanged?.HasListeners() == true)
                             {
-                                if (token.IsCancellationRequested) return;
-
-                                var bytes = await SaveArtwork(thumbnailStream);
-
-                                if (token.IsCancellationRequested) return;
-
-                                var thumbnail = await CreateThumbnailFromBytesAsync(bytes);
-
-                                if (token.IsCancellationRequested) return;
-
-                                updater.Thumbnail = thumbnail;
-                                updater.Update();
-
-                                var artworkChanged = npsmInfoSnapshot?.TrackData?.Artwork == null ||
-                                    bytes == null ||
-                                    !bytes.AsSpan().SequenceEqual(npsmInfoSnapshot.TrackData.Artwork);
-
-                                if (npsmInfoSnapshot?.TrackData != null)
-                                {
-                                    npsmInfoSnapshot.TrackData.Artwork = bytes;
-                                }
-
-                                if (token.IsCancellationRequested) return;
-
-                                if (artworkChanged && ArtworkChanged?.HasListeners() == true)
-                                {
-                                    ArtworkChanged?.Invoke(this, new ArtworkModel { Artwork = bytes });
-                                }
+                                ArtworkChanged?.Invoke(this, new ArtworkModel { Artwork = thumbnailBytes });
                             }
-                            catch (Exception ex)
-                            {
-                                Logger.Error(TAG, ex, "Error saving NPSM artwork");
-                            }
-                            finally
-                            {
-                                artworkTask.TrySetResult(true);
-                            }
+                        }
+                        catch (Exception ex)
+                        {
+                            Logger.Error(TAG, ex, "Error saving NPSM artwork");
+                        }
+                        finally
+                        {
+                            artworkTask.TrySetResult(true);
                         }
                     });
 
                     if (!enqueued)
                     {
-                        thumbnailStream.Dispose();
                         artworkTask.TrySetResult(true);
                     }
+                }
+                else if (isNewTrack)
+                {
+                    _npsmInfo.TrackData.Artwork = null;
                 }
 
                 _currentTrack = _npsmInfo?.TrackData;
@@ -343,8 +347,6 @@ namespace iTunes.SMTC.AppleMusic
                         _ => MediaPlaybackStatus.Stopped,
                     };
                 }
-
-                _npsmInfo.VolumeState = _currentVolume;
             }
         }
 
