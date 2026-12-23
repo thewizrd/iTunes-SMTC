@@ -134,11 +134,12 @@ namespace iTunes.SMTC.Remote
                     }
 
                     // Keep service name/type compatible with MediaControllerRemote Android discovery
-                    var service = new ServiceProfile("am-remote", "_itunes-smtc._tcp", (ushort)port, [ipAddr]);
+                    var service = new ServiceProfile("media-controller-remote", "_itunes-smtc._tcp", (ushort)port, [ipAddr]);
                     service.AddProperty("hostname", ipAddr.ToString());
                     service.AddProperty("port", port.ToString());
                     service.AddProperty("uri", "/api/am-remote");
                     service.AddProperty("machineName", Environment.MachineName);
+                    service.AddProperty("displayName", $"Media Controller Helper ({Environment.MachineName})");
 
                     ServiceUri = new UriBuilder(Uri.UriSchemeHttp, ipAddr.ToString(), port).Uri;
 
