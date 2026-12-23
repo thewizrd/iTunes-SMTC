@@ -70,4 +70,9 @@ namespace iTunes.SMTC.Remote.Model
         public bool IsPlaying { get; set; }
         public bool IsSelected { get; set; }
     }
+
+    public sealed class ServerInfo
+    {
+        public string MachineName { get; set; }
+    }
 }

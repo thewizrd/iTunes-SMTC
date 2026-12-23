@@ -114,6 +114,16 @@ namespace iTunes.SMTC.Remote
         }
 
         [HttpGet]
+        [ActionName("serverInfo")]
+        public IActionResult GetServerInfo()
+        {
+            return Ok(new ServerInfo
+            {
+                MachineName = Environment.MachineName
+            });
+        }
+
+        [HttpGet]
         [ActionName("subscribe")]
         [Produces("text/event-stream")]
         [ResponseCache(NoStore = true)]

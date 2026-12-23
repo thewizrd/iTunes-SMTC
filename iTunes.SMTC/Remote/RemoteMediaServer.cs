@@ -8,7 +8,6 @@ using Microsoft.AspNetCore.Server.Kestrel.Core;
 using Microsoft.Extensions.DependencyInjection;
 using Microsoft.Extensions.Hosting;
 using Microsoft.Extensions.Logging;
-using System.Collections.Immutable;
 using System.Net;
 using System.Net.Sockets;
 using System.Text.Json;
@@ -135,10 +134,11 @@ namespace iTunes.SMTC.Remote
                     }
 
                     // Keep service name/type compatible with MediaControllerRemote Android discovery
-                    var service = new ServiceProfile("am-remote", "_itunes-smtc._tcp", (ushort)port, ImmutableList.Create(ipAddr));
+                    var service = new ServiceProfile("am-remote", "_itunes-smtc._tcp", (ushort)port, [ipAddr]);
                     service.AddProperty("hostname", ipAddr.ToString());
                     service.AddProperty("port", port.ToString());
                     service.AddProperty("uri", "/api/am-remote");
+                    service.AddProperty("machineName", Environment.MachineName);
 
                     ServiceUri = new UriBuilder(Uri.UriSchemeHttp, ipAddr.ToString(), port).Uri;
 
