@@ -1,8 +1,8 @@
-# Media Controller Helper for iTunes / Apple Music Preview
+# Media Controller Helper
 
-Integrates iTunes / Apple Music Preview with Windows 10/11 system media controls
+Integrates iTunes / Apple Music with Windows 10/11 system media controls and allows remote control via [Media Controller Remote](https://github.com/thewizrd/MediaControllerRemote).
 
-Available for Windows 10/11; Requires iTunes or Apple Music Preview of course
+Available for Windows 10/11; Requires iTunes or Apple Music of course.
 
 ## Screenshots
 
