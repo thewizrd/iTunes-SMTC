@@ -15,32 +15,97 @@ namespace iTunes.SMTC.AppleMusic
         private NowPlayingSession MediaSession;
         private MediaPlaybackDataSource MediaPlaybackSource;
         private NPSMInfo _npsmInfo;
+        private CancellationTokenSource _npsmCts;
 
         private bool UseMediaSession = false;
 
         private void StartNPSMService()
         {
-            if (NPSManager != null)
-            {
-                StopNPSMService();
-            }
+            StopNPSMService();
 
+            var cts = new CancellationTokenSource();
+            var previous = Interlocked.Exchange(ref _npsmCts, cts);
             try
             {
-                NPSManager = new NowPlayingSessionManager();
-                NPSManager.SessionListChanged += NPSManager_SessionsChanged;
-                ReloadSessions(NPSManager);
+                previous?.Cancel();
+                previous?.Dispose();
             }
-            catch (Exception ex)
+            catch { }
+
+            _ = InitializeNPSMServiceAsync(cts.Token);
+        }
+
+        private async Task InitializeNPSMServiceAsync(CancellationToken token)
+        {
+            var retryDelay = TimeSpan.FromSeconds(15);
+
+            while (!token.IsCancellationRequested && !_isControllerStopped)
             {
-                Logger.Error(TAG, ex, "Error starting NPSM service");
-                // Fallback
-                _statusTimer?.Start();
+                var manager = await NpsmHelper.CreateSessionManagerAsync(TimeSpan.FromSeconds(5), token).ConfigureAwait(false);
+
+                if (token.IsCancellationRequested || _isControllerStopped)
+                {
+                    return;
+                }
+
+                if (manager != null)
+                {
+                    try
+                    {
+                        NPSManager = manager;
+                        manager.SessionListChanged += NPSManager_SessionsChanged;
+
+                        if (token.IsCancellationRequested || _isControllerStopped)
+                        {
+                            StopNPSMService();
+                            return;
+                        }
+
+                        ReloadSessions(manager);
+                        return;
+                    }
+                    catch (Exception ex)
+                    {
+                        Logger.Error(TAG, ex, "Error attaching NPSM service");
+                        var failedManager = Interlocked.Exchange(ref NPSManager, null);
+                        if (failedManager != null)
+                        {
+                            _ = Task.Run(() =>
+                            {
+                                try { failedManager.SessionListChanged -= NPSManager_SessionsChanged; } catch { }
+                            });
+                        }
+                    }
+                }
+
+                // Fallback timer keeps running while NPSM is unavailable; retry periodically in background
+                if (!_isControllerStopped)
+                {
+                    try { _statusTimer?.Start(); } catch { }
+                }
+
+                try
+                {
+                    await Task.Delay(retryDelay, token).ConfigureAwait(false);
+                    if (retryDelay < TimeSpan.FromSeconds(30))
+                    {
+                        retryDelay = TimeSpan.FromSeconds(30);
+                    }
+                }
+                catch (OperationCanceledException)
+                {
+                    return;
+                }
             }
         }
 
         private void NPSManager_SessionsChanged(object sender, NowPlayingSessionManagerEventArgs args)
         {
+            if (_isControllerStopped || NPSManager == null)
+            {
+                return;
+            }
+
             try
             {
                 if (args.NotificationType == NowPlayingSessionManagerNotificationType.SessionCreated)
@@ -124,41 +189,54 @@ namespace iTunes.SMTC.AppleMusic
 
         private void StopNPSMService()
         {
+            var cts = Interlocked.Exchange(ref _npsmCts, null);
+            try
+            {
+                cts?.Cancel();
+                cts?.Dispose();
+            }
+            catch { }
+
             UnloadSession();
 
-            // Unregister events
-            if (NPSManager != null)
+            // Unregister events asynchronously so a hung NPSM service cannot block the UI thread
+            var manager = Interlocked.Exchange(ref NPSManager, null);
+            if (manager != null)
             {
-                try
+                _ = Task.Run(() =>
                 {
-                    NPSManager.SessionListChanged -= NPSManager_SessionsChanged;
-                }
-                catch (Exception ex)
-                {
-                    Logger.Error(TAG, ex, "Error stopping NPSM service");
-                }
+                    try
+                    {
+                        manager.SessionListChanged -= NPSManager_SessionsChanged;
+                    }
+                    catch (Exception ex)
+                    {
+                        Logger.Error(TAG, ex, "Error stopping NPSM service");
+                    }
+                });
             }
-
-            NPSManager = null;
         }
 
         private void UnloadSession()
         {
-            if (MediaPlaybackSource != null)
-            {
-                try
-                {
-                    MediaPlaybackSource.MediaPlaybackDataChanged -= MediaPlaybackSource_MediaPlaybackDataChanged;
-                }
-                catch (Exception ex)
-                {
-                    Logger.Error(TAG, ex, "Error unloading NPSM session");
-                }
-            }
-
-            MediaPlaybackSource = null;
+            var source = Interlocked.Exchange(ref MediaPlaybackSource, null);
             MediaSession = null;
             _npsmInfo = null;
+
+            if (source != null)
+            {
+                _ = Task.Run(() =>
+                {
+                    try
+                    {
+                        source.MediaPlaybackDataChanged -= MediaPlaybackSource_MediaPlaybackDataChanged;
+                    }
+                    catch (Exception ex)
+                    {
+                        Logger.Error(TAG, ex, "Error unloading NPSM session");
+                    }
+                });
+            }
         }
 
         private void UpdatePlayer(MediaPlaybackDataSource source)
@@ -352,6 +430,11 @@ namespace iTunes.SMTC.AppleMusic
 
         private void MediaPlaybackSource_MediaPlaybackDataChanged(object sender, MediaPlaybackDataChangedArgs e)
         {
+            if (_isControllerStopped || MediaPlaybackSource == null)
+            {
+                return;
+            }
+
             try
             {
                 switch (e.DataChangedEvent)

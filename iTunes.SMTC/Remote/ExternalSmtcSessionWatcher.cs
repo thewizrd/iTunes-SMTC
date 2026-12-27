@@ -1,4 +1,5 @@
 using iTunes.SMTC.Logging;
+using iTunes.SMTC.Utils;
 using NPSMLib;
 using System.Diagnostics;
 
@@ -16,6 +17,8 @@ namespace iTunes.SMTC.Remote
         private readonly Dictionary<string, ExternalSmtcSession> _trackedSessions = new(StringComparer.OrdinalIgnoreCase);
 
         private NowPlayingSessionManager _npsmManager;
+        private CancellationTokenSource _startCts;
+        private volatile bool _isStarted;
         private volatile bool _disposed;
         private int _syncRequested;
         private int _syncRunning;
@@ -31,53 +34,113 @@ namespace iTunes.SMTC.Remote
         {
             if (_disposed) return;
 
+            CancellationToken token;
             lock (_syncLock)
             {
-                if (_npsmManager != null)
+                if (_disposed || _isStarted)
                 {
                     return;
+                }
+
+                _isStarted = true;
+                _startCts?.Cancel();
+                _startCts?.Dispose();
+                _startCts = new CancellationTokenSource();
+                token = _startCts.Token;
+            }
+
+            _ = InitializeNpsmAsync(token);
+        }
+
+        private async Task InitializeNpsmAsync(CancellationToken token)
+        {
+            var retryDelay = TimeSpan.FromSeconds(15);
+
+            while (_isStarted && !_disposed && !token.IsCancellationRequested)
+            {
+                var manager = await NpsmHelper.CreateSessionManagerAsync(TimeSpan.FromSeconds(5), token).ConfigureAwait(false);
+
+                if (!_isStarted || _disposed || token.IsCancellationRequested)
+                {
+                    return;
+                }
+
+                if (manager != null)
+                {
+                    bool attached = false;
+                    try
+                    {
+                        manager.SessionListChanged += NpsmManager_SessionListChanged;
+
+                        lock (_syncLock)
+                        {
+                            if (_isStarted && !_disposed && !token.IsCancellationRequested)
+                            {
+                                _npsmManager = manager;
+                                attached = true;
+                            }
+                        }
+
+                        if (!attached)
+                        {
+                            _ = Task.Run(() =>
+                            {
+                                try { manager.SessionListChanged -= NpsmManager_SessionListChanged; } catch { }
+                            });
+                            return;
+                        }
+
+                        RequestSync();
+                        return;
+                    }
+                    catch (Exception ex)
+                    {
+                        Logger.Error(TAG, ex, "Error attaching external SMTC watcher to NPSM");
+                        _ = Task.Run(() =>
+                        {
+                            try { manager.SessionListChanged -= NpsmManager_SessionListChanged; } catch { }
+                        });
+                    }
                 }
 
                 try
                 {
-                    _npsmManager = new NowPlayingSessionManager();
-                    _npsmManager.SessionListChanged += NpsmManager_SessionListChanged;
+                    await Task.Delay(retryDelay, token).ConfigureAwait(false);
+                    if (retryDelay < TimeSpan.FromSeconds(30))
+                    {
+                        retryDelay = TimeSpan.FromSeconds(30);
+                    }
                 }
-                catch (Exception ex)
+                catch (OperationCanceledException)
                 {
-                    Logger.Error(TAG, ex, "Error starting external SMTC watcher");
-                    _npsmManager = null;
                     return;
                 }
             }
-
-            RequestSync();
         }
 
         public void Stop()
         {
             NowPlayingSessionManager manager;
+            CancellationTokenSource cts;
             List<ExternalSmtcSession> toRemove;
 
             lock (_syncLock)
             {
+                _isStarted = false;
+                cts = _startCts;
+                _startCts = null;
                 manager = _npsmManager;
                 _npsmManager = null;
                 toRemove = _trackedSessions.Values.ToList();
                 _trackedSessions.Clear();
             }
 
-            if (manager != null)
+            try
             {
-                try
-                {
-                    manager.SessionListChanged -= NpsmManager_SessionListChanged;
-                }
-                catch (Exception ex)
-                {
-                    Logger.Error(TAG, ex, "Error unsubscribing from NPSM SessionListChanged");
-                }
+                cts?.Cancel();
+                cts?.Dispose();
             }
+            catch { }
 
             foreach (var session in toRemove)
             {
@@ -86,23 +149,45 @@ namespace iTunes.SMTC.Remote
                     _sessionManager.UnregisterSession(session.Key);
                 }
                 catch { }
-
-                try
-                {
-                    session.Dispose();
-                }
-                catch { }
             }
 
             if (toRemove.Count > 0)
             {
                 SessionsChanged?.Invoke(this, EventArgs.Empty);
             }
+
+            // Offload COM unsubscriptions so a hung NPSM service cannot block the UI thread
+            if (manager != null || toRemove.Count > 0)
+            {
+                _ = Task.Run(() =>
+                {
+                    if (manager != null)
+                    {
+                        try
+                        {
+                            manager.SessionListChanged -= NpsmManager_SessionListChanged;
+                        }
+                        catch (Exception ex)
+                        {
+                            Logger.Error(TAG, ex, "Error unsubscribing from NPSM SessionListChanged");
+                        }
+                    }
+
+                    foreach (var session in toRemove)
+                    {
+                        try
+                        {
+                            session.Dispose();
+                        }
+                        catch { }
+                    }
+                });
+            }
         }
 
         private void NpsmManager_SessionListChanged(object sender, NowPlayingSessionManagerEventArgs args)
         {
-            if (_disposed) return;
+            if (_disposed || !_isStarted) return;
 
             if (args?.NotificationType == NowPlayingSessionManagerNotificationType.CurrentSessionChanged)
             {

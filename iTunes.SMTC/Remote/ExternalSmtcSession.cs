@@ -720,11 +720,14 @@ namespace iTunes.SMTC.Remote
             var source = Interlocked.Exchange(ref _dataSource, null);
             if (source != null)
             {
-                try
+                _ = Task.Run(() =>
                 {
-                    source.MediaPlaybackDataChanged -= DataSource_MediaPlaybackDataChanged;
-                }
-                catch { }
+                    try
+                    {
+                        source.MediaPlaybackDataChanged -= DataSource_MediaPlaybackDataChanged;
+                    }
+                    catch { }
+                });
             }
         }
 
