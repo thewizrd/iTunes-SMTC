@@ -13,7 +13,7 @@
     <AssemblyTitle Condition="'$(Configuration)' == 'Debug' or '$(Configuration)' == 'UnpackagedDebug'">Media Controller Helper (Debug)</AssemblyTitle>
     <AssemblyTitle Condition="'$(Configuration)' == 'Release' or '$(Configuration)' == 'UnpackagedRelease'">Media Controller Helper</AssemblyTitle>
 		<AssemblyVersion></AssemblyVersion>
-		<Version>1.6.1.0</Version>
+		<Version>1.6.2.0</Version>
 		<Company>Dave Antoine</Company>
 		<Title>$(AssemblyTitle)</Title>
 		<Product>$(AssemblyTitle)</Product>
